@@ -9,6 +9,86 @@ use rustorch_core::{
 use std::fmt;
 use std::sync::Arc;
 
+/// Deterministic CPU pseudo-random number generator.
+#[derive(Debug, Clone)]
+pub struct CPUGenerator {
+    state: u64,
+}
+
+impl CPUGenerator {
+    /// Creates a generator with an explicit seed.
+    #[must_use]
+    pub fn new(seed: u64) -> Self {
+        Self {
+            state: if seed == 0 { 0x4d595df4d0f33173 } else { seed },
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self
+            .state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.state
+    }
+
+    /// Returns a uniform float64 value in `[0, 1)`.
+    pub fn uniform_unit(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 * (1.0 / 9007199254740992.0)
+    }
+
+    /// Fills a tensor with independent uniform values.
+    pub fn uniform(&mut self, tensor: &mut Tensor, low: f64, high: f64) -> Result<()> {
+        if !low.is_finite() || !high.is_finite() || high < low {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "uniform bounds must be finite and high >= low",
+            ));
+        }
+        let values: Vec<f64> = (0..tensor.numel())
+            .map(|_| low + (high - low) * self.uniform_unit())
+            .collect();
+        tensor.fill_from_f64_values(&values)
+    }
+
+    /// Fills a tensor with a Box-Muller normal distribution.
+    pub fn normal(&mut self, tensor: &mut Tensor, mean: f64, stddev: f64) -> Result<()> {
+        if !stddev.is_finite() || stddev < 0.0 {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "normal standard deviation must be finite and non-negative",
+            ));
+        }
+        let mut values = Vec::with_capacity(tensor.numel());
+        let mut index = 0;
+        while index < tensor.numel() {
+            let u1 = self.uniform_unit().max(f64::MIN_POSITIVE);
+            let u2 = self.uniform_unit();
+            let radius = (-2.0 * u1.ln()).sqrt();
+            let angle = 2.0 * std::f64::consts::PI * u2;
+            values.push(mean + stddev * radius * angle.cos());
+            index += 1;
+            if index < tensor.numel() {
+                values.push(mean + stddev * radius * angle.sin());
+                index += 1;
+            }
+        }
+        values.truncate(tensor.numel());
+        tensor.fill_from_f64_values(&values)
+    }
+
+    /// Returns the raw generator seed state.
+    #[must_use]
+    pub fn state(&self) -> u64 {
+        self.state
+    }
+
+    /// Restores a raw generator state.
+    pub fn set_state(&mut self, state: u64) {
+        self.state = state;
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Storage {
     Bool(Vec<bool>),
@@ -201,6 +281,39 @@ fn scalar_to_f64(scalar: Scalar) -> f64 {
         Scalar::Int(value) => value as f64,
         Scalar::UInt(value) => value as f64,
         Scalar::Float(value) => value,
+    }
+}
+
+fn normalize_dim(dim: isize, rank: usize) -> Result<usize> {
+    if rank == 0 {
+        return Err(Error::new(
+            ErrorKind::InvalidIndex,
+            "scalar tensors have no reduction dimension",
+        ));
+    }
+    let dim = if dim < 0 { rank as isize + dim } else { dim };
+    if dim < 0 || dim as usize >= rank {
+        Err(Error::new(
+            ErrorKind::InvalidIndex,
+            "reduction dimension is out of range",
+        ))
+    } else {
+        Ok(dim as usize)
+    }
+}
+
+fn reduction_output_dtype(dtype: DType) -> DType {
+    match dtype {
+        DType::Bool
+        | DType::Int8
+        | DType::UInt8
+        | DType::Int16
+        | DType::UInt16
+        | DType::Int32
+        | DType::UInt32
+        | DType::Int64
+        | DType::UInt64 => DType::Int64,
+        _ => dtype,
     }
 }
 
@@ -642,6 +755,21 @@ impl Tensor {
         Ok(tensor)
     }
 
+    fn fill_from_f64_values(&mut self, values: &[f64]) -> Result<()> {
+        if values.len() != self.numel() {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "fill value count does not match tensor",
+            ));
+        }
+        let indices = self.iter_linear_indices();
+        let storage = self.make_mut_storage()?;
+        for (index, &value) in indices.iter().zip(values) {
+            storage.set(*index, Scalar::Float(value))?;
+        }
+        Ok(())
+    }
+
     fn make_mut_storage(&mut self) -> Result<&mut Storage> {
         if Arc::strong_count(&self.storage) > 1 {
             Arc::make_mut(&mut self.storage);
@@ -952,6 +1080,192 @@ impl Tensor {
         Ok(result)
     }
 
+    /// Concatenates tensors along an existing dimension.
+    pub fn cat(tensors: &[Self], dim: usize) -> Result<Self> {
+        if tensors.is_empty() {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "cat requires at least one tensor",
+            ));
+        }
+        let dtype = tensors[0].dtype();
+        let rank = tensors[0].shape.rank();
+        if dim >= rank {
+            return Err(Error::new(
+                ErrorKind::InvalidIndex,
+                "cat dimension is out of range",
+            ));
+        }
+        let mut output_dimensions = tensors[0].shape.dims().to_vec();
+        for tensor in tensors.iter().skip(1) {
+            if tensor.dtype() != dtype {
+                return Err(Error::new(
+                    ErrorKind::DtypeMismatch,
+                    "cat tensors must have matching dtypes",
+                ));
+            }
+            if tensor.shape.rank() != rank {
+                return Err(Error::new(
+                    ErrorKind::InvalidShape,
+                    "cat tensors must have matching ranks",
+                ));
+            }
+            for (axis, &output_dimension) in output_dimensions.iter().enumerate().take(rank) {
+                if axis != dim && tensor.shape.dims()[axis] != output_dimension {
+                    return Err(Error::new(
+                        ErrorKind::InvalidShape,
+                        "cat tensors have incompatible non-cat dimensions",
+                    ));
+                }
+            }
+            output_dimensions[dim] = output_dimensions[dim]
+                .checked_add(tensor.shape.dims()[dim])
+                .ok_or_else(|| Error::new(ErrorKind::InvalidShape, "cat output overflow"))?;
+        }
+
+        let output_shape = Shape::new(output_dimensions)?;
+        let mut values = vec![0.0; output_shape.numel()];
+        let output_strides = Strides::contiguous(&output_shape);
+        for (flat, value) in values.iter_mut().enumerate() {
+            let mut remainder = flat;
+            let mut coords = vec![0usize; rank];
+            for (axis, coordinate) in coords.iter_mut().enumerate().take(rank) {
+                *coordinate = remainder / output_strides.values()[axis];
+                remainder %= output_strides.values()[axis];
+            }
+
+            let mut offset = 0usize;
+            let mut selected = 0usize;
+            for (index, tensor) in tensors.iter().enumerate() {
+                let end = offset + tensor.shape.dims()[dim];
+                if coords[dim] < end {
+                    selected = index;
+                    break;
+                }
+                offset = end;
+            }
+            let mut local_coords = coords;
+            local_coords[dim] -= offset;
+            *value = tensors[selected].get(&local_coords)?;
+        }
+        let storage = storage_from_f64_vec(dtype, &mut values)?;
+        Self::from_storage(storage, output_shape)
+    }
+
+    /// Stacks tensors along a new dimension.
+    pub fn stack(tensors: &[Self], dim: usize) -> Result<Self> {
+        if tensors.is_empty() {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "stack requires at least one tensor",
+            ));
+        }
+        let rank = tensors[0].shape.rank();
+        if dim > rank {
+            return Err(Error::new(
+                ErrorKind::InvalidIndex,
+                "stack dimension is out of range",
+            ));
+        }
+        let mut expanded = Vec::with_capacity(tensors.len());
+        for tensor in tensors {
+            if tensor.shape != tensors[0].shape || tensor.dtype() != tensors[0].dtype() {
+                return Err(Error::new(
+                    ErrorKind::InvalidShape,
+                    "stack tensors must have matching shapes and dtypes",
+                ));
+            }
+            expanded.push(tensor.unsqueeze(dim)?);
+        }
+        Self::cat(&expanded, dim)
+    }
+
+    /// Selects tensor elements from `x` or `y` according to a boolean tensor.
+    pub fn r#where(condition: &Self, x: &Self, y: &Self) -> Result<Self> {
+        if x.dtype() != y.dtype() {
+            return Err(Error::new(
+                ErrorKind::DtypeMismatch,
+                "where tensors must have matching dtypes",
+            ));
+        }
+        let shape = broadcast_shape(
+            broadcast_shape(condition.shape.dims(), x.shape.dims())?.dims(),
+            y.shape.dims(),
+        )?;
+        let condition_values = condition.broadcast_values(&shape)?;
+        let x_values = x.broadcast_values(&shape)?;
+        let y_values = y.broadcast_values(&shape)?;
+        let mut values: Vec<f64> = condition_values
+            .into_iter()
+            .zip(x_values)
+            .zip(y_values)
+            .map(|((condition, x), y)| if condition != 0.0 { x } else { y })
+            .collect();
+        let storage = storage_from_f64_vec(x.dtype(), &mut values)?;
+        Self::from_storage(storage, shape)
+    }
+
+    /// Reduces a tensor along one dimension.
+    pub fn sum_dim(&self, dim: isize, keepdim: bool) -> Result<Self> {
+        let dim = normalize_dim(dim, self.shape.rank())?;
+        let mut output_dimensions = self.shape.dims().to_vec();
+        if keepdim {
+            output_dimensions[dim] = 1;
+        } else {
+            output_dimensions.remove(dim);
+        }
+        let output_shape = if output_dimensions.is_empty() {
+            Shape::scalar()
+        } else {
+            Shape::new(output_dimensions)?
+        };
+        let mut values = vec![0.0; output_shape.numel()];
+        let output_strides = Strides::contiguous(&output_shape);
+        for (flat, value) in values.iter_mut().enumerate() {
+            let mut coords = vec![0usize; self.shape.rank()];
+            if output_shape.is_scalar() {
+                coords.fill(0);
+            } else {
+                let mut remainder = flat;
+                let mut output_axis = 0usize;
+                for (axis, coordinate) in coords.iter_mut().enumerate().take(self.shape.rank()) {
+                    if keepdim && axis == dim {
+                        *coordinate = 0;
+                        continue;
+                    }
+                    if !keepdim && axis == dim {
+                        *coordinate = 0;
+                        continue;
+                    }
+                    *coordinate = remainder / output_strides.values()[output_axis];
+                    remainder %= output_strides.values()[output_axis];
+                    output_axis += 1;
+                }
+            }
+            let mut sum = 0.0;
+            for reduced in 0..self.shape.dims()[dim] {
+                coords[dim] = reduced;
+                sum += self.get(&coords)?;
+            }
+            *value = sum;
+        }
+        let storage = storage_from_f64_vec(reduction_output_dtype(self.dtype()), &mut values)?;
+        Self::from_storage(storage, output_shape)
+    }
+
+    /// Computes a mean along one dimension.
+    pub fn mean_dim(&self, dim: isize, keepdim: bool) -> Result<Self> {
+        let sum = self.sum_dim(dim, keepdim)?;
+        let dim = normalize_dim(dim, self.shape.rank())?;
+        if self.shape.dims()[dim] == 0 {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "mean over an empty dimension is undefined",
+            ));
+        }
+        sum.mul_scalar(1.0 / self.shape.dims()[dim] as f64)
+    }
+
     /// Splits a tensor along a dimension into equal or near-equal pieces.
     pub fn split(&self, sizes: &[usize], dim: usize) -> Result<Vec<Self>> {
         if dim >= self.shape.rank() {
@@ -1030,14 +1344,502 @@ impl Tensor {
         binary_op(self, rhs, |left, right| left / right)
     }
 
+    /// Negates every element.
+    pub fn neg(&self) -> Result<Self> {
+        unary_op(self, |value| -value)
+    }
+
+    /// Raises every element to a scalar power.
+    pub fn pow(&self, exponent: impl Into<Scalar>) -> Result<Self> {
+        let exponent = scalar_to_f64(exponent.into());
+        unary_op(self, |value| value.powf(exponent))
+    }
+
+    /// Computes square root.
+    pub fn sqrt(&self) -> Result<Self> {
+        unary_op(self, f64::sqrt)
+    }
+
+    /// Computes reciprocal square root.
+    pub fn rsqrt(&self) -> Result<Self> {
+        unary_op(self, |value| 1.0 / value.sqrt())
+    }
+
+    /// Computes exponentials.
+    pub fn exp(&self) -> Result<Self> {
+        unary_op(self, f64::exp)
+    }
+
+    /// Computes natural logarithms.
+    pub fn log(&self) -> Result<Self> {
+        unary_op(self, f64::ln)
+    }
+
+    /// Computes sine.
+    pub fn sin(&self) -> Result<Self> {
+        unary_op(self, f64::sin)
+    }
+
+    /// Computes cosine.
+    pub fn cos(&self) -> Result<Self> {
+        unary_op(self, f64::cos)
+    }
+
+    /// Computes tanh.
+    pub fn tanh(&self) -> Result<Self> {
+        unary_op(self, f64::tanh)
+    }
+
+    /// Floors every element.
+    pub fn floor(&self) -> Result<Self> {
+        unary_op(self, f64::floor)
+    }
+
+    /// Ceils every element.
+    pub fn ceil(&self) -> Result<Self> {
+        unary_op(self, f64::ceil)
+    }
+
+    /// Adds a scalar to every element.
+    pub fn clamp(&self, minimum: impl Into<Scalar>, maximum: impl Into<Scalar>) -> Result<Self> {
+        let minimum = scalar_to_f64(minimum.into());
+        let maximum = scalar_to_f64(maximum.into());
+        if maximum < minimum {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "clamp maximum must be greater than or equal to minimum",
+            ));
+        }
+        unary_op(self, |value| value.clamp(minimum, maximum))
+    }
+
+    /// In-place addition with shape and dtype validation.
+    pub fn add_(&mut self, rhs: &Self) -> Result<()> {
+        if self.dtype() != rhs.dtype() {
+            return Err(Error::new(
+                ErrorKind::DtypeMismatch,
+                "in-place operations require matching dtypes",
+            ));
+        }
+        let shape = broadcast_shape(self.shape.dims(), rhs.shape.dims())?;
+        if shape.dims() != self.shape.dims() {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "in-place operation cannot change the tensor shape",
+            ));
+        }
+        let rhs_values = rhs.broadcast_values(&shape)?;
+        let indices = self.iter_linear_indices();
+        let mut values = self.as_f64_vec();
+        for (value, rhs_value) in values.iter_mut().zip(rhs_values) {
+            *value += rhs_value;
+        }
+        let storage = self.make_mut_storage()?;
+        for (index, value) in indices.iter().zip(values) {
+            storage.set(*index, Scalar::Float(value))?;
+        }
+        Ok(())
+    }
+
     /// Adds a scalar.
     pub fn add_scalar(&self, scalar: impl Into<Scalar>) -> Result<Self> {
         scalar_op(self, scalar.into(), |left, right| left + right)
     }
 
+    /// Multiplies every element by a scalar.
+    pub fn mul_scalar(&self, scalar: impl Into<Scalar>) -> Result<Self> {
+        scalar_op(self, scalar.into(), |left, right| left * right)
+    }
+
     /// Returns element-wise equality as a boolean tensor.
     pub fn eq(&self, rhs: &Self) -> Result<Self> {
         binary_bool_op(self, rhs, |left, right| left == right)
+    }
+
+    /// Returns element-wise less-than comparisons.
+    pub fn lt(&self, rhs: &Self) -> Result<Self> {
+        binary_bool_op(self, rhs, |left, right| left < right)
+    }
+
+    /// Returns element-wise less-than-or-equal comparisons.
+    pub fn le(&self, rhs: &Self) -> Result<Self> {
+        binary_bool_op(self, rhs, |left, right| left <= right)
+    }
+
+    /// Returns element-wise greater-than comparisons.
+    pub fn gt(&self, rhs: &Self) -> Result<Self> {
+        binary_bool_op(self, rhs, |left, right| left > right)
+    }
+
+    /// Returns element-wise greater-than-or-equal comparisons.
+    pub fn ge(&self, rhs: &Self) -> Result<Self> {
+        binary_bool_op(self, rhs, |left, right| left >= right)
+    }
+
+    /// Computes dot product for two one-dimensional tensors.
+    pub fn dot(&self, rhs: &Self) -> Result<Self> {
+        if self.shape.rank() != 1 || rhs.shape.rank() != 1 {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "dot requires one-dimensional tensors",
+            ));
+        }
+        if self.dtype() != rhs.dtype() {
+            return Err(Error::new(
+                ErrorKind::DtypeMismatch,
+                "dot tensors must have matching dtypes",
+            ));
+        }
+        if self.numel() != rhs.numel() {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "dot tensor lengths must match",
+            ));
+        }
+        let value: f64 = self
+            .as_f64_vec()
+            .iter()
+            .zip(rhs.as_f64_vec())
+            .map(|(left, right)| left * right)
+            .sum();
+        Self::scalar(value)
+    }
+
+    /// Computes outer product for two one-dimensional tensors.
+    pub fn outer(&self, rhs: &Self) -> Result<Self> {
+        if self.shape.rank() != 1 || rhs.shape.rank() != 1 {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "outer requires one-dimensional tensors",
+            ));
+        }
+        if self.dtype() != rhs.dtype() {
+            return Err(Error::new(
+                ErrorKind::DtypeMismatch,
+                "outer tensors must have matching dtypes",
+            ));
+        }
+        let mut values = Vec::with_capacity(self.numel() * rhs.numel());
+        for left in self.as_f64_vec() {
+            for right in rhs.as_f64_vec() {
+                values.push(left * right);
+            }
+        }
+        let storage = storage_from_f64_vec(self.dtype(), &mut values)?;
+        let shape = Shape::new(vec![self.numel(), rhs.numel()])?;
+        Self::from_storage(storage, shape)
+    }
+
+    /// Computes matrix multiplication for one- and two-dimensional tensors.
+    pub fn matmul(&self, rhs: &Self) -> Result<Self> {
+        if self.shape.rank() == 1 && rhs.shape.rank() == 1 {
+            return self.dot(rhs);
+        }
+        if self.shape.rank() != 2 || rhs.shape.rank() != 2 {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "Phase 2 matmul supports only vectors and matrices",
+            ));
+        }
+        if self.dtype() != rhs.dtype() {
+            return Err(Error::new(
+                ErrorKind::DtypeMismatch,
+                "matmul tensors must have matching dtypes",
+            ));
+        }
+        let rows = self.shape.dims()[0];
+        let inner = self.shape.dims()[1];
+        if rhs.shape.dims()[0] != inner {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "matmul inner dimensions do not match",
+            ));
+        }
+        let columns = rhs.shape.dims()[1];
+        let left = self.as_f64_vec();
+        let right = rhs.as_f64_vec();
+        let mut values = Vec::with_capacity(rows * columns);
+        for row in 0..rows {
+            for column in 0..columns {
+                let mut sum = 0.0;
+                for index in 0..inner {
+                    sum += left[row * inner + index] * right[index * columns + column];
+                }
+                values.push(sum);
+            }
+        }
+        let storage = storage_from_f64_vec(self.dtype(), &mut values)?;
+        Self::from_storage(storage, Shape::new(vec![rows, columns])?)
+    }
+
+    /// Returns the trace of a square matrix.
+    pub fn trace(&self) -> Result<Self> {
+        if self.shape.rank() != 2 {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "trace requires a two-dimensional tensor",
+            ));
+        }
+        let rows = self.shape.dims()[0];
+        let columns = self.shape.dims()[1];
+        if rows != columns {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "trace requires a square matrix",
+            ));
+        }
+        let mut sum = 0.0;
+        for index in 0..rows {
+            sum += self.get(&[index, index])?;
+        }
+        Self::scalar(sum)
+    }
+
+    /// Stable softmax over one dimension.
+    pub fn softmax(&self, dim: isize) -> Result<Self> {
+        let dim = normalize_dim(dim, self.shape.rank())?;
+        let max = self.max_dim(dim, true)?;
+        let shifted = self.sub_broadcast_dim(&max, dim)?;
+        let exponent = unary_op(&shifted, f64::exp)?;
+        let denominator = exponent.sum_dim(dim as isize, true)?;
+        exponent.div_broadcast_dim(&denominator, dim)
+    }
+
+    /// Stable log-softmax over one dimension.
+    pub fn log_softmax(&self, dim: isize) -> Result<Self> {
+        let softmax = self.softmax(dim)?;
+        unary_op(&softmax, f64::ln)
+    }
+
+    /// Stable log-sum-exp over one dimension.
+    pub fn logsumexp(&self, dim: isize, keepdim: bool) -> Result<Self> {
+        let dim = normalize_dim(dim, self.shape.rank())?;
+        let max = self.max_dim(dim, true)?;
+        let shifted = self.sub_broadcast_dim(&max, dim)?;
+        let exponent = unary_op(&shifted, f64::exp)?;
+        let sum = exponent.sum_dim(dim as isize, keepdim)?;
+        if keepdim {
+            unary_op(&sum, f64::ln).and_then(|logged| logged.add_broadcast(&max))
+        } else {
+            let logged = unary_op(&sum, f64::ln)?;
+            let max_squeezed = max.squeeze()?;
+            logged.add(&max_squeezed)
+        }
+    }
+
+    /// Selects elements along a dimension using a flat integer index tensor.
+    pub fn index_select(&self, dim: usize, indices: &[usize]) -> Result<Self> {
+        if dim >= self.shape.rank() {
+            return Err(Error::new(
+                ErrorKind::InvalidIndex,
+                "index_select dimension is out of range",
+            ));
+        }
+        let mut dimensions = self.shape.dims().to_vec();
+        dimensions[dim] = indices.len();
+        let shape = Shape::new(dimensions)?;
+        let mut values = Vec::with_capacity(shape.numel());
+        for flat in 0..shape.numel() {
+            let strides = Strides::contiguous(&shape);
+            let mut remainder = flat;
+            let mut coords = vec![0usize; shape.rank()];
+            for (axis, coordinate) in coords.iter_mut().enumerate().take(shape.rank()) {
+                *coordinate = remainder / strides.values()[axis];
+                remainder %= strides.values()[axis];
+            }
+            let selected = coords[dim];
+            if selected >= indices.len() {
+                return Err(Error::new(
+                    ErrorKind::InvalidIndex,
+                    "index_select index overflow",
+                ));
+            }
+            if indices[selected] >= self.shape.dims()[dim] {
+                return Err(Error::new(
+                    ErrorKind::InvalidIndex,
+                    "index_select index is outside the tensor",
+                ));
+            }
+            coords[dim] = indices[selected];
+            values.push(self.get(&coords)?);
+        }
+        let mut storage_values = values;
+        let storage = storage_from_f64_vec(self.dtype(), &mut storage_values)?;
+        Self::from_storage(storage, shape)
+    }
+
+    /// Returns values and flat indices for the largest values along an axis.
+    pub fn topk(&self, k: usize, dim: isize, largest: bool) -> Result<(Self, Self)> {
+        let dim = normalize_dim(dim, self.shape.rank())?;
+        if k > self.shape.dims()[dim] {
+            return Err(Error::new(
+                ErrorKind::InvalidIndex,
+                "topk k exceeds the dimension length",
+            ));
+        }
+        let mut dimensions = self.shape.dims().to_vec();
+        dimensions[dim] = k;
+        let output_shape = Shape::new(dimensions)?;
+        let mut values = Vec::with_capacity(output_shape.numel());
+        let mut indices = Vec::with_capacity(output_shape.numel());
+        let output_strides = Strides::contiguous(&output_shape);
+        for flat in 0..output_shape.numel() {
+            let mut remainder = flat;
+            let mut coords = vec![0usize; self.shape.rank()];
+            for (axis, coordinate) in coords.iter_mut().enumerate().take(self.shape.rank()) {
+                *coordinate = remainder / output_strides.values()[axis];
+                remainder %= output_strides.values()[axis];
+            }
+            let mut candidates = Vec::with_capacity(self.shape.dims()[dim]);
+            let mut source_coords = coords.clone();
+            for index in 0..self.shape.dims()[dim] {
+                source_coords[dim] = index;
+                candidates.push((index, self.get(&source_coords)?));
+            }
+            candidates.sort_by(|left, right| {
+                if largest {
+                    right
+                        .1
+                        .partial_cmp(&left.1)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                } else {
+                    left.1
+                        .partial_cmp(&right.1)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                }
+            });
+            let selected = coords[dim];
+            values.push(candidates[selected].1);
+            indices.push(candidates[selected].0 as f64);
+        }
+        let mut value_storage = values;
+        let mut index_storage = indices;
+        let values = Self::from_storage(
+            storage_from_f64_vec(self.dtype(), &mut value_storage)?,
+            output_shape.clone(),
+        )?;
+        let indices = Self::from_storage(
+            storage_from_f64_vec(DType::Int64, &mut index_storage)?,
+            output_shape,
+        )?;
+        Ok((values, indices))
+    }
+
+    /// Computes cumulative sums along one dimension.
+    pub fn cumsum(&self, dim: isize) -> Result<Self> {
+        let dim = normalize_dim(dim, self.shape.rank())?;
+        let mut values = vec![0.0; self.numel()];
+        let strides = Strides::contiguous(&self.shape);
+        for (flat, value) in values.iter_mut().enumerate().take(self.numel()) {
+            let mut remainder = flat;
+            let mut coords = vec![0usize; self.shape.rank()];
+            for (axis, coordinate) in coords.iter_mut().enumerate().take(self.shape.rank()) {
+                *coordinate = remainder / strides.values()[axis];
+                remainder %= strides.values()[axis];
+            }
+            let mut sum = 0.0;
+            for index in 0..=coords[dim] {
+                coords[dim] = index;
+                sum += self.get(&coords)?;
+            }
+            *value = sum;
+        }
+        let storage = storage_from_f64_vec(reduction_output_dtype(self.dtype()), &mut values)?;
+        Self::from_storage(storage, self.shape.clone())
+    }
+
+    fn max_dim(&self, dim: usize, keepdim: bool) -> Result<Self> {
+        let mut output_dimensions = self.shape.dims().to_vec();
+        if keepdim {
+            output_dimensions[dim] = 1;
+        } else {
+            output_dimensions.remove(dim);
+        }
+        let output_shape = if output_dimensions.is_empty() {
+            Shape::scalar()
+        } else {
+            Shape::new(output_dimensions)?
+        };
+        let mut values = vec![f64::NEG_INFINITY; output_shape.numel()];
+        let output_strides = Strides::contiguous(&output_shape);
+        for (flat, value) in values.iter_mut().enumerate() {
+            let mut coords = vec![0usize; self.shape.rank()];
+            let mut remainder = flat;
+            let mut output_axis = 0usize;
+            for (axis, coordinate) in coords.iter_mut().enumerate().take(self.shape.rank()) {
+                if axis == dim {
+                    continue;
+                }
+                *coordinate = if output_shape.is_scalar() {
+                    0
+                } else {
+                    remainder / output_strides.values()[output_axis]
+                };
+                if !output_shape.is_scalar() {
+                    remainder %= output_strides.values()[output_axis];
+                }
+                output_axis += 1;
+            }
+            for reduced in 0..self.shape.dims()[dim] {
+                coords[dim] = reduced;
+                *value = value.max(self.get(&coords)?);
+            }
+        }
+        let storage = storage_from_f64_vec(self.dtype(), &mut values)?;
+        Self::from_storage(storage, output_shape)
+    }
+
+    fn sub_broadcast_dim(&self, rhs: &Self, dim: usize) -> Result<Self> {
+        let mut rhs_dimensions = rhs.shape.dims().to_vec();
+        if rhs.shape.is_scalar() {
+            return self.sub(rhs);
+        }
+        if rhs_dimensions.len() != self.shape.rank() {
+            rhs_dimensions.insert(dim, 1);
+        }
+        if rhs_dimensions.len() == self.shape.rank() {
+            return self.sub(rhs);
+        }
+        let shape = broadcast_shape(self.shape.dims(), rhs.shape.dims())?;
+        let left_values = self.broadcast_values(&shape)?;
+        let right_values = rhs.broadcast_values(&shape)?;
+        let mut values: Vec<f64> = left_values
+            .iter()
+            .zip(right_values)
+            .map(|(&left, right)| left - right)
+            .collect();
+        let storage = storage_from_f64_vec(self.dtype(), &mut values)?;
+        Self::from_storage(storage, shape)
+    }
+
+    fn div_broadcast_dim(&self, rhs: &Self, dim: usize) -> Result<Self> {
+        let _ = dim;
+        if rhs.shape.is_scalar() {
+            return self.div(rhs);
+        }
+        let shape = broadcast_shape(self.shape.dims(), rhs.shape.dims())?;
+        let left_values = self.broadcast_values(&shape)?;
+        let right_values = rhs.broadcast_values(&shape)?;
+        let mut values: Vec<f64> = left_values
+            .iter()
+            .zip(right_values)
+            .map(|(&left, right)| left / right)
+            .collect();
+        let storage = storage_from_f64_vec(self.dtype(), &mut values)?;
+        Self::from_storage(storage, shape)
+    }
+
+    fn add_broadcast(&self, rhs: &Self) -> Result<Self> {
+        let shape = broadcast_shape(self.shape.dims(), rhs.shape.dims())?;
+        let left_values = self.broadcast_values(&shape)?;
+        let right_values = rhs.broadcast_values(&shape)?;
+        let mut values: Vec<f64> = left_values
+            .iter()
+            .zip(right_values)
+            .map(|(&left, right)| left + right)
+            .collect();
+        let storage = storage_from_f64_vec(self.dtype(), &mut values)?;
+        Self::from_storage(storage, shape)
     }
 }
 
@@ -1177,6 +1979,12 @@ fn scalar_op(
         .map(|&value| operation(value, scalar))
         .collect();
     let storage = storage_from_f64_vec(tensor.dtype(), &mut values.clone())?;
+    Tensor::from_storage(storage, tensor.shape.clone())
+}
+
+fn unary_op(tensor: &Tensor, operation: impl Fn(f64) -> f64) -> Result<Tensor> {
+    let mut values: Vec<f64> = tensor.as_f64_vec().iter().copied().map(operation).collect();
+    let storage = storage_from_f64_vec(tensor.dtype(), &mut values)?;
     Tensor::from_storage(storage, tensor.shape.clone())
 }
 
@@ -1447,5 +2255,94 @@ mod tests {
         assert_eq!(squeezed.shape().dims(), &[3]);
         let unsqueezed = squeezed.unsqueeze(1).unwrap();
         assert_eq!(unsqueezed.shape().dims(), &[3, 1]);
+    }
+
+    #[test]
+    fn cat_stack_where_and_reductions() {
+        let left = Tensor::from_slice_f32(&[1.0, 2.0], [2]).unwrap();
+        let right = Tensor::from_slice_f32(&[3.0, 4.0], [2]).unwrap();
+        let concatenated = Tensor::cat(&[left.clone(), right.clone()], 0).unwrap();
+        assert_eq!(concatenated.as_f64_vec(), vec![1.0, 2.0, 3.0, 4.0]);
+        let stacked = Tensor::stack(&[left.clone(), right.clone()], 0).unwrap();
+        assert_eq!(stacked.shape().dims(), &[2, 2]);
+
+        let condition = Tensor::from_slice_bool(&[true, false, true, false], [2, 2]).unwrap();
+        let x = Tensor::from_slice_f32(&[1.0, 2.0, 3.0, 4.0], [2, 2]).unwrap();
+        let y = Tensor::from_slice_f32(&[10.0, 20.0, 30.0, 40.0], [2, 2]).unwrap();
+        let selected = Tensor::r#where(&condition, &x, &y).unwrap();
+        assert_eq!(selected.as_f64_vec(), vec![1.0, 20.0, 3.0, 40.0]);
+
+        let matrix = Tensor::from_slice_f32(&[1.0, 2.0, 3.0, 4.0], [2, 2]).unwrap();
+        let sums = matrix.sum_dim(1, false).unwrap();
+        assert_eq!(sums.as_f64_vec(), vec![3.0, 7.0]);
+        let means = matrix.mean_dim(1, false).unwrap();
+        assert_eq!(means.as_f64_vec(), vec![1.5, 3.5]);
+    }
+
+    #[test]
+    fn matmul_trace_and_unary_operations() {
+        let left = Tensor::from_slice_f32(&[1.0, 2.0, 3.0, 4.0], [2, 2]).unwrap();
+        let right = Tensor::from_slice_f32(&[5.0, 6.0, 7.0, 8.0], [2, 2]).unwrap();
+        let result = left.matmul(&right).unwrap();
+        assert_eq!(result.as_f64_vec(), vec![19.0, 22.0, 43.0, 50.0]);
+        assert_eq!(left.trace().unwrap().as_f64_vec(), vec![5.0]);
+
+        let vector_a = Tensor::from_slice_f32(&[1.0, 2.0, 3.0], [3]).unwrap();
+        let vector_b = Tensor::from_slice_f32(&[4.0, 5.0, 6.0], [3]).unwrap();
+        assert_eq!(vector_a.dot(&vector_b).unwrap().as_f64_vec(), vec![32.0]);
+        assert_eq!(vector_a.outer(&vector_b).unwrap().shape().dims(), &[3, 3]);
+
+        assert_eq!(
+            left.neg().unwrap().as_f64_vec(),
+            vec![-1.0, -2.0, -3.0, -4.0]
+        );
+        assert_eq!(
+            left.pow(2.0).unwrap().as_f64_vec(),
+            vec![1.0, 4.0, 9.0, 16.0]
+        );
+    }
+
+    #[test]
+    fn stable_softmax_and_rng() {
+        let values = Tensor::from_slice_f32(&[1000.0, 1001.0, 1002.0], [3]).unwrap();
+        let softmax = values.softmax(0).unwrap();
+        let sum = softmax.sum().unwrap();
+        assert!((sum - 1.0).abs() < 1e-5);
+
+        let mut generator = CPUGenerator::new(1234);
+        let state_before = generator.state();
+        let mut uniform = Tensor::zeros([100], TensorOptions::with_dtype(DType::Float64)).unwrap();
+        generator.uniform(&mut uniform, -1.0, 1.0).unwrap();
+        assert_ne!(generator.state(), state_before);
+        assert!(uniform
+            .as_f64_vec()
+            .iter()
+            .all(|&value| (-1.0..1.0).contains(&value)));
+
+        let state = generator.state();
+        let mut restored = Tensor::zeros([16], TensorOptions::with_dtype(DType::Float64)).unwrap();
+        generator.normal(&mut restored, 0.0, 1.0).unwrap();
+        let restored_values = restored.as_f64_vec();
+        generator.set_state(state);
+        let mut replay = Tensor::zeros([16], TensorOptions::with_dtype(DType::Float64)).unwrap();
+        generator.normal(&mut replay, 0.0, 1.0).unwrap();
+        assert_eq!(restored_values, replay.as_f64_vec());
+    }
+
+    #[test]
+    fn logsumexp_index_topk_and_cumsum() {
+        let matrix = Tensor::from_slice_f32(&[1.0, 2.0, 3.0, 4.0], [2, 2]).unwrap();
+        let result = matrix.logsumexp(1, false).unwrap();
+        assert_eq!(result.shape().dims(), &[2]);
+        assert!(result.as_f64_vec()[0] > 2.0);
+
+        let selected = matrix.index_select(1, &[1, 0]).unwrap();
+        assert_eq!(selected.as_f64_vec(), vec![2.0, 1.0, 4.0, 3.0]);
+        let cumsum = matrix.cumsum(1).unwrap();
+        assert_eq!(cumsum.as_f64_vec(), vec![1.0, 3.0, 3.0, 7.0]);
+
+        let (values, indices) = matrix.topk(1, 1, true).unwrap();
+        assert_eq!(values.as_f64_vec(), vec![2.0, 4.0]);
+        assert_eq!(indices.as_f64_vec(), vec![1.0, 1.0]);
     }
 }

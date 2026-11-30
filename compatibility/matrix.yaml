@@ -2,6 +2,15 @@ schema_version: 1
 api:
   tensor:
     status: experimental
+    operations:
+      constructors: experimental
+      reshape_views: experimental
+      elementwise: experimental
+      reductions: experimental
+      cat_stack_where: experimental
+      indexing: experimental
+      rng: experimental
+      matmul: experimental
   autograd:
     status: unsupported
   nn:

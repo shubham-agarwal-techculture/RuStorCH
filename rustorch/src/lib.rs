@@ -10,7 +10,7 @@ pub use rustorch_optim as optim;
 pub use rustorch_tensor as tensor;
 
 pub use rustorch_core::{DType, Device, Layout, Scalar, Shape, Strides, TensorOptions};
-pub use rustorch_tensor::Tensor;
+pub use rustorch_tensor::{CPUGenerator, Tensor};
 
 #[cfg(feature = "compile")]
 pub use rustorch_compile as compile;
