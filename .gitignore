@@ -1,0 +1,74 @@
+# Rust build output
+/target/
+**/*.rs.bk
+Cargo.lock
+
+# IDE and editor files
+.vscode/
+.idea/
+*.code-workspace
+*.swp
+*.swo
+
+# Operating system metadata
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Logs and temporary files
+*.log
+*.tmp
+*.cache
+
+# Compiled artifacts
+*.pdb
+*.exe
+*.dll
+*.dylib
+*.so
+*.lib
+*.a
+*.o
+
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+.env
+.env.*
+
+# Rust and ML reports
+coverage/
+lcov.info
+proptest-regressions/
+criterion/
+benchmarks/output/
+benchmark-results/
+reports/
+profile/
+traces/
+*.profraw
+*.prof
+
+# Models and datasets
+*.ckpt
+*.checkpoint
+*.onnx
+*.pt
+*.pth
+*.safetensors
+*.npy
+*.npz
+datasets/
+data/
+checkpoints/
+
+# Secrets
+*.secret
+*.pem
+*.key
