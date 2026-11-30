@@ -1062,6 +1062,35 @@ impl Tensor {
         Ok(result)
     }
 
+    /// Applies an elementwise float64 function in place.
+    pub fn map_f64_(&mut self, mut operation: impl FnMut(f64) -> f64) -> Result<()> {
+        let values = self.as_f64_vec();
+        let indices = self.iter_linear_indices();
+        let storage = self.make_mut_storage()?;
+        for (linear, value) in indices.iter().zip(values) {
+            storage.set(*linear, Scalar::Float(operation(value)))?;
+        }
+        Ok(())
+    }
+
+    /// Applies an elementwise gradient update in place.
+    pub fn apply_gradient_(&mut self, gradient: &Tensor, scale: f64) -> Result<()> {
+        if self.shape != gradient.shape {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "parameter and gradient shapes differ",
+            ));
+        }
+        let grad_values = gradient.as_f64_vec();
+        let values = self.as_f64_vec();
+        let indices = self.iter_linear_indices();
+        let storage = self.make_mut_storage()?;
+        for ((linear, value), gradient) in indices.iter().zip(values).zip(grad_values) {
+            storage.set(*linear, Scalar::Float(value - scale * gradient))?;
+        }
+        Ok(())
+    }
+
     /// Returns a reshaped view where possible, copying to contiguous storage otherwise.
     pub fn reshape(&self, shape: impl Into<ShapeLike>) -> Result<Self> {
         let shape = shape.into().resolve(self.numel())?;
