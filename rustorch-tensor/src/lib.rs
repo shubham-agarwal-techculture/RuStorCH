@@ -7,7 +7,46 @@ use rustorch_core::{
     DType, Device, Error, ErrorKind, Layout, Result, Scalar, Shape, Strides, TensorOptions,
 };
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::Mutex;
+
+static NEXT_GRAD_ID: AtomicU64 = AtomicU64::new(1);
+thread_local! {
+    static GRAD_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Controls whether operations construct an autograd graph.
+#[derive(Debug)]
+pub struct GradModeGuard {
+    previous: bool,
+}
+
+impl Drop for GradModeGuard {
+    fn drop(&mut self) {
+        GRAD_ENABLED.with(|enabled| enabled.set(self.previous));
+    }
+}
+
+/// Disables graph construction for the duration of the returned guard.
+#[must_use]
+pub fn no_grad() -> GradModeGuard {
+    let previous = GRAD_ENABLED.with(|enabled| enabled.replace(false));
+    GradModeGuard { previous }
+}
+
+/// Enables graph construction for the duration of the returned guard.
+#[must_use]
+pub fn enable_grad() -> GradModeGuard {
+    let previous = GRAD_ENABLED.with(|enabled| enabled.replace(true));
+    GradModeGuard { previous }
+}
+
+/// Returns whether graph construction is enabled.
+#[must_use]
+pub fn grad_enabled() -> bool {
+    GRAD_ENABLED.with(|enabled| enabled.get())
+}
 
 /// Deterministic CPU pseudo-random number generator.
 #[derive(Debug, Clone)]
@@ -382,6 +421,139 @@ fn bfloat_from_f32(value: f32) -> u16 {
     (value.to_bits() >> 16) as u16
 }
 
+/// An operator recorded in a dynamic autograd graph.
+#[derive(Debug, Clone)]
+pub enum GradOp {
+    /// Tensor-tensor addition.
+    Add,
+    /// Tensor-tensor subtraction.
+    Sub,
+    /// Tensor-tensor multiplication.
+    Mul,
+    /// Tensor-tensor division.
+    Div,
+    /// Unary negation.
+    Neg,
+    /// Scalar power.
+    Pow(Scalar),
+    /// Exponential.
+    Exp,
+    /// Natural logarithm.
+    Log,
+    /// Hyperbolic tangent.
+    Tanh,
+    /// Sine.
+    Sin,
+    /// Cosine.
+    Cos,
+    /// Square root.
+    Sqrt,
+    /// Reciprocal square root.
+    Rsqrt,
+    /// Floor.
+    Floor,
+    /// Ceiling.
+    Ceil,
+    /// Clamp.
+    Clamp,
+    /// Tensor-scalar addition.
+    ScalarAdd(Scalar),
+    /// Tensor-scalar multiplication.
+    ScalarMul(Scalar),
+    /// Full reduction.
+    Sum,
+    /// One-dimensional reduction.
+    SumDim {
+        /// Reduction dimension.
+        dim: usize,
+        /// Whether singleton result dimensions are retained.
+        keepdim: bool,
+    },
+    /// Mean over one dimension.
+    MeanDim {
+        /// Reduction dimension.
+        dim: usize,
+        /// Whether singleton result dimensions are retained.
+        keepdim: bool,
+    },
+    /// Matrix multiplication.
+    Matmul,
+    /// Softmax.
+    Softmax {
+        /// Softmax dimension.
+        dim: usize,
+    },
+    /// Log-softmax.
+    LogSoftmax {
+        /// Log-softmax dimension.
+        dim: usize,
+    },
+    /// Elementwise selection.
+    Where,
+    /// Shape reshape.
+    Reshape,
+    /// Two-axis transpose.
+    Transpose {
+        /// First transposed axis.
+        dim0: usize,
+        /// Second transposed axis.
+        dim1: usize,
+    },
+    /// Arbitrary permutation.
+    Permute,
+}
+
+/// A node in the dynamic autograd graph.
+#[derive(Debug, Clone)]
+pub struct GradNode {
+    id: u64,
+    op: GradOp,
+    inputs: Vec<Arc<Tensor>>,
+}
+
+impl GradNode {
+    /// Returns the node identifier.
+    #[must_use]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Returns the recorded operator.
+    #[must_use]
+    pub fn op(&self) -> &GradOp {
+        &self.op
+    }
+
+    /// Returns the recorded input tensors.
+    #[must_use]
+    pub fn inputs(&self) -> &[Arc<Tensor>] {
+        &self.inputs
+    }
+}
+
+#[derive(Debug)]
+struct GradMeta {
+    id: u64,
+    requires_grad: bool,
+    is_leaf: bool,
+    grad_fn: Option<Arc<GradNode>>,
+    grad: Arc<Mutex<Option<Arc<Tensor>>>>,
+    retain_grad: bool,
+}
+
+impl Clone for GradMeta {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            requires_grad: self.requires_grad,
+            is_leaf: self.is_leaf,
+            grad_fn: self.grad_fn.clone(),
+            grad: Arc::clone(&self.grad),
+            retain_grad: self.retain_grad,
+        }
+    }
+}
+
 /// A dense CPU tensor with PyTorch-style shape, strides, and storage offset.
 #[derive(Debug)]
 pub struct Tensor {
@@ -389,6 +561,7 @@ pub struct Tensor {
     shape: Shape,
     strides: Strides,
     storage_offset: usize,
+    grad_meta: Arc<GradMeta>,
 }
 
 impl Tensor {
@@ -401,11 +574,20 @@ impl Tensor {
             ));
         }
         let strides = Strides::contiguous(&shape);
+        let grad_meta = Arc::new(GradMeta {
+            id: NEXT_GRAD_ID.fetch_add(1, Ordering::Relaxed),
+            requires_grad: false,
+            is_leaf: true,
+            grad_fn: None,
+            grad: Arc::new(Mutex::new(None)),
+            retain_grad: false,
+        });
         Ok(Self {
             storage: Arc::new(storage),
             shape,
             strides,
             storage_offset: 0,
+            grad_meta,
         })
     }
 
@@ -427,6 +609,14 @@ impl Tensor {
             shape,
             strides,
             storage_offset,
+            grad_meta: Arc::new(GradMeta {
+                id: NEXT_GRAD_ID.fetch_add(1, Ordering::Relaxed),
+                requires_grad: false,
+                is_leaf: true,
+                grad_fn: None,
+                grad: Arc::new(Mutex::new(None)),
+                retain_grad: false,
+            }),
         })
     }
 
@@ -589,6 +779,74 @@ impl Tensor {
     #[must_use]
     pub fn dtype(&self) -> DType {
         self.storage.dtype()
+    }
+
+    /// Reports whether this tensor requires gradients.
+    #[must_use]
+    pub fn requires_grad(&self) -> bool {
+        self.grad_meta.requires_grad
+    }
+
+    /// Sets whether this tensor requires gradients.
+    pub fn requires_grad_(mut self, requires_grad: bool) -> Result<Self> {
+        let mut meta = (*self.grad_meta).clone();
+        meta.requires_grad = requires_grad;
+        meta.is_leaf = meta.grad_fn.is_none();
+        if !requires_grad {
+            meta.grad_fn = None;
+        }
+        self.grad_meta = Arc::new(meta);
+        Ok(self)
+    }
+
+    /// Reports whether this tensor is a leaf tensor.
+    #[must_use]
+    pub fn is_leaf(&self) -> bool {
+        self.grad_meta.is_leaf
+    }
+
+    /// Returns the gradient accumulated for this tensor.
+    #[must_use]
+    pub fn grad(&self) -> Option<Tensor> {
+        self.grad_meta
+            .grad
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|tensor| tensor.as_ref().clone()))
+    }
+
+    /// Keeps gradients on non-leaf tensors after backward.
+    pub fn retain_grad(mut self) -> Result<Self> {
+        let mut meta = (*self.grad_meta).clone();
+        meta.retain_grad = true;
+        self.grad_meta = Arc::new(meta);
+        Ok(self)
+    }
+
+    /// Reports whether gradients are retained on this tensor.
+    #[must_use]
+    pub fn retain_grad_enabled(&self) -> bool {
+        self.grad_meta.retain_grad
+    }
+
+    /// Returns the gradient function for this tensor, if any.
+    #[must_use]
+    pub fn grad_fn(&self) -> Option<&GradNode> {
+        self.grad_meta.grad_fn.as_deref()
+    }
+
+    /// Returns a tensor detached from the current computation graph.
+    pub fn detach(&self) -> Tensor {
+        let mut tensor = self.clone();
+        tensor.grad_meta = Arc::new(GradMeta {
+            id: NEXT_GRAD_ID.fetch_add(1, Ordering::Relaxed),
+            requires_grad: false,
+            is_leaf: true,
+            grad_fn: None,
+            grad: Arc::new(Mutex::new(None)),
+            retain_grad: false,
+        });
+        tensor
     }
 
     /// Returns the CPU device.
@@ -815,21 +1073,25 @@ impl Tensor {
         }
         if self.is_contiguous() {
             let strides = Strides::contiguous(&shape);
-            Self::view(
+            let mut result = Self::view(
                 Arc::clone(&self.storage),
                 shape,
                 strides,
                 self.storage_offset,
-            )
+            )?;
+            attach_unary_grad(&mut result, self, GradOp::Reshape);
+            Ok(result)
         } else {
             let contiguous = self.contiguous()?;
             let strides = Strides::contiguous(&shape);
-            Self::view(
+            let mut result = Self::view(
                 Arc::clone(&contiguous.storage),
                 shape,
                 strides,
                 contiguous.storage_offset,
-            )
+            )?;
+            attach_unary_grad(&mut result, self, GradOp::Reshape);
+            Ok(result)
         }
     }
 
@@ -999,6 +1261,18 @@ impl Tensor {
             return Ok(0.0);
         }
         Ok(self.as_f64_vec().iter().copied().sum())
+    }
+
+    /// Computes the sum and retains a tensor-valued autograd result.
+    pub fn sum_tensor(&self) -> Result<Self> {
+        if self.numel() == 0 {
+            let mut result = Tensor::scalar(0.0)?;
+            attach_unary_grad(&mut result, self, GradOp::Sum);
+            return Ok(result);
+        }
+        let mut result = Tensor::scalar(self.as_f64_vec().iter().copied().sum::<f64>())?;
+        attach_unary_grad(&mut result, self, GradOp::Sum);
+        Ok(result)
     }
 
     /// Computes the arithmetic mean.
@@ -1250,7 +1524,9 @@ impl Tensor {
             *value = sum;
         }
         let storage = storage_from_f64_vec(reduction_output_dtype(self.dtype()), &mut values)?;
-        Self::from_storage(storage, output_shape)
+        let mut result = Self::from_storage(storage, output_shape)?;
+        attach_unary_grad_with_meta(&mut result, self, GradOp::SumDim { dim, keepdim });
+        Ok(result)
     }
 
     /// Computes a mean along one dimension.
@@ -1326,78 +1602,80 @@ impl Tensor {
 
     /// Adds another tensor with broadcasted shapes.
     pub fn add(&self, rhs: &Self) -> Result<Self> {
-        binary_op(self, rhs, |left, right| left + right)
+        binary_op(self, rhs, GradOp::Add, |left, right| left + right)
     }
 
     /// Subtracts another tensor with broadcasted shapes.
     pub fn sub(&self, rhs: &Self) -> Result<Self> {
-        binary_op(self, rhs, |left, right| left - right)
+        binary_op(self, rhs, GradOp::Sub, |left, right| left - right)
     }
 
     /// Multiplies another tensor with broadcasted shapes.
     pub fn mul(&self, rhs: &Self) -> Result<Self> {
-        binary_op(self, rhs, |left, right| left * right)
+        binary_op(self, rhs, GradOp::Mul, |left, right| left * right)
     }
 
     /// Divides another tensor with broadcasted shapes.
     pub fn div(&self, rhs: &Self) -> Result<Self> {
-        binary_op(self, rhs, |left, right| left / right)
+        binary_op(self, rhs, GradOp::Div, |left, right| left / right)
     }
 
     /// Negates every element.
     pub fn neg(&self) -> Result<Self> {
-        unary_op(self, |value| -value)
+        unary_op(self, GradOp::Neg, |value| -value)
     }
 
     /// Raises every element to a scalar power.
     pub fn pow(&self, exponent: impl Into<Scalar>) -> Result<Self> {
         let exponent = scalar_to_f64(exponent.into());
-        unary_op(self, |value| value.powf(exponent))
+        unary_op(self, GradOp::Pow(Scalar::Float(exponent)), |value| {
+            value.powf(exponent)
+        })
     }
 
     /// Computes square root.
     pub fn sqrt(&self) -> Result<Self> {
-        unary_op(self, f64::sqrt)
+        unary_op(self, GradOp::Sqrt, f64::sqrt)
     }
 
     /// Computes reciprocal square root.
     pub fn rsqrt(&self) -> Result<Self> {
-        unary_op(self, |value| 1.0 / value.sqrt())
+        unary_op(self, GradOp::Rsqrt, |value| 1.0 / value.sqrt())
     }
 
     /// Computes exponentials.
     pub fn exp(&self) -> Result<Self> {
-        unary_op(self, f64::exp)
+        unary_op(self, GradOp::Exp, f64::exp)
     }
 
     /// Computes natural logarithms.
     pub fn log(&self) -> Result<Self> {
-        unary_op(self, f64::ln)
+        unary_op(self, GradOp::Log, f64::ln)
     }
 
     /// Computes sine.
     pub fn sin(&self) -> Result<Self> {
-        unary_op(self, f64::sin)
+        unary_op(self, GradOp::Sin, f64::sin)
     }
 
     /// Computes cosine.
     pub fn cos(&self) -> Result<Self> {
-        unary_op(self, f64::cos)
+        unary_op(self, GradOp::Cos, f64::cos)
     }
 
     /// Computes tanh.
     pub fn tanh(&self) -> Result<Self> {
-        unary_op(self, f64::tanh)
+        unary_op(self, GradOp::Tanh, f64::tanh)
     }
 
     /// Floors every element.
     pub fn floor(&self) -> Result<Self> {
-        unary_op(self, f64::floor)
+        unary_op(self, GradOp::Floor, f64::floor)
     }
 
     /// Ceils every element.
     pub fn ceil(&self) -> Result<Self> {
-        unary_op(self, f64::ceil)
+        unary_op(self, GradOp::Ceil, f64::ceil)
     }
 
     /// Adds a scalar to every element.
@@ -1410,7 +1688,7 @@ impl Tensor {
                 "clamp maximum must be greater than or equal to minimum",
             ));
         }
-        unary_op(self, |value| value.clamp(minimum, maximum))
+        unary_op(self, GradOp::Clamp, |value| value.clamp(minimum, maximum))
     }
 
     /// In-place addition with shape and dtype validation.
@@ -1443,12 +1721,18 @@ impl Tensor {
 
     /// Adds a scalar.
     pub fn add_scalar(&self, scalar: impl Into<Scalar>) -> Result<Self> {
-        scalar_op(self, scalar.into(), |left, right| left + right)
+        let scalar = scalar.into();
+        scalar_op(self, scalar, GradOp::ScalarAdd(scalar), |left, right| {
+            left + right
+        })
     }
 
     /// Multiplies every element by a scalar.
     pub fn mul_scalar(&self, scalar: impl Into<Scalar>) -> Result<Self> {
-        scalar_op(self, scalar.into(), |left, right| left * right)
+        let scalar = scalar.into();
+        scalar_op(self, scalar, GradOp::ScalarMul(scalar), |left, right| {
+            left * right
+        })
     }
 
     /// Returns element-wise equality as a boolean tensor.
@@ -1474,6 +1758,85 @@ impl Tensor {
     /// Returns element-wise greater-than-or-equal comparisons.
     pub fn ge(&self, rhs: &Self) -> Result<Self> {
         binary_bool_op(self, rhs, |left, right| left >= right)
+    }
+
+    /// Computes mean squared error and retains the computation graph.
+    pub fn mse_loss(&self, target: &Self) -> Result<Self> {
+        let difference = self.sub(target)?;
+        let squared = difference.mul(&difference)?;
+        squared
+            .sum_tensor()?
+            .mul_scalar(1.0 / squared.numel() as f64)
+    }
+
+    /// Clears this tensor's accumulated gradient.
+    pub fn zero_grad(&mut self) {
+        if let Ok(mut grad) = self.grad_meta.grad.lock() {
+            *grad = None;
+        }
+    }
+
+    /// Computes gradients of this tensor with respect to its graph leaves.
+    pub fn backward(&self) -> Result<()> {
+        let implicit = if self.shape.numel() == 1 {
+            Tensor::from_f64_for_autograd(self.dtype(), &[1.0], self.shape.clone())?
+        } else {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "backward on a non-scalar tensor requires an explicit gradient",
+            ));
+        };
+        self.backward_with_grad(&implicit)
+    }
+
+    /// Computes gradients using an explicit upstream gradient.
+    pub fn backward_with_grad(&self, upstream: &Tensor) -> Result<()> {
+        if self.dtype() != upstream.dtype() {
+            return Err(Error::new(
+                ErrorKind::DtypeMismatch,
+                "backward gradient dtype does not match tensor dtype",
+            ));
+        }
+        if self.shape != upstream.shape {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "backward gradient shape does not match tensor",
+            ));
+        }
+        let mut grad_map: std::collections::HashMap<u64, Tensor> = std::collections::HashMap::new();
+        grad_map.insert(self.grad_meta.id, upstream.clone());
+        let mut nodes: Vec<Arc<GradNode>> = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+
+        fn collect(
+            tensor: &Tensor,
+            nodes: &mut Vec<Arc<GradNode>>,
+            visited: &mut std::collections::HashSet<u64>,
+        ) {
+            let Some(node) = tensor.grad_meta.grad_fn.clone() else {
+                return;
+            };
+            if visited.insert(node.id) {
+                for input in &node.inputs {
+                    collect(input, nodes, visited);
+                }
+                nodes.push(node);
+            }
+        }
+
+        collect(self, &mut nodes, &mut visited);
+        for node in nodes.into_iter().rev() {
+            let upstream = grad_map.get(&node.id).cloned().ok_or_else(|| {
+                Error::new(ErrorKind::InternalInvariant, "missing graph gradient")
+            })?;
+            apply_backward(&node, &upstream, &mut grad_map)?;
+        }
+        Ok(())
+    }
+
+    fn from_f64_for_autograd(dtype: DType, values: &[f64], shape: Shape) -> Result<Self> {
+        let storage = storage_from_f64_vec(dtype, &mut values.to_vec())?;
+        Self::from_storage(storage, shape)
     }
 
     /// Computes dot product for two one-dimensional tensors.
@@ -1502,7 +1865,9 @@ impl Tensor {
             .zip(rhs.as_f64_vec())
             .map(|(left, right)| left * right)
             .sum();
-        Self::scalar(value)
+        let mut result = Self::scalar(value)?;
+        attach_binary_grad(&mut result, self, rhs, GradOp::Matmul);
+        Ok(result)
     }
 
     /// Computes outer product for two one-dimensional tensors.
@@ -1527,7 +1892,9 @@ impl Tensor {
         }
         let storage = storage_from_f64_vec(self.dtype(), &mut values)?;
         let shape = Shape::new(vec![self.numel(), rhs.numel()])?;
-        Self::from_storage(storage, shape)
+        let mut result = Self::from_storage(storage, shape)?;
+        attach_binary_grad(&mut result, self, rhs, GradOp::Mul);
+        Ok(result)
     }
 
     /// Computes matrix multiplication for one- and two-dimensional tensors.
@@ -1569,7 +1936,9 @@ impl Tensor {
             }
         }
         let storage = storage_from_f64_vec(self.dtype(), &mut values)?;
-        Self::from_storage(storage, Shape::new(vec![rows, columns])?)
+        let mut result = Self::from_storage(storage, Shape::new(vec![rows, columns])?)?;
+        attach_binary_grad(&mut result, self, rhs, GradOp::Matmul);
+        Ok(result)
     }
 
     /// Returns the trace of a square matrix.
@@ -1600,7 +1969,7 @@ impl Tensor {
         let dim = normalize_dim(dim, self.shape.rank())?;
         let max = self.max_dim(dim, true)?;
         let shifted = self.sub_broadcast_dim(&max, dim)?;
-        let exponent = unary_op(&shifted, f64::exp)?;
+        let exponent = unary_op(&shifted, GradOp::Exp, f64::exp)?;
         let denominator = exponent.sum_dim(dim as isize, true)?;
         exponent.div_broadcast_dim(&denominator, dim)
     }
@@ -1608,7 +1977,7 @@ impl Tensor {
     /// Stable log-softmax over one dimension.
     pub fn log_softmax(&self, dim: isize) -> Result<Self> {
         let softmax = self.softmax(dim)?;
-        unary_op(&softmax, f64::ln)
+        unary_op(&softmax, GradOp::Log, f64::ln)
     }
 
     /// Stable log-sum-exp over one dimension.
@@ -1616,12 +1985,12 @@ impl Tensor {
         let dim = normalize_dim(dim, self.shape.rank())?;
         let max = self.max_dim(dim, true)?;
         let shifted = self.sub_broadcast_dim(&max, dim)?;
-        let exponent = unary_op(&shifted, f64::exp)?;
+        let exponent = unary_op(&shifted, GradOp::Exp, f64::exp)?;
         let sum = exponent.sum_dim(dim as isize, keepdim)?;
         if keepdim {
-            unary_op(&sum, f64::ln).and_then(|logged| logged.add_broadcast(&max))
+            unary_op(&sum, GradOp::Log, f64::ln).and_then(|logged| logged.add_broadcast(&max))
         } else {
-            let logged = unary_op(&sum, f64::ln)?;
+            let logged = unary_op(&sum, GradOp::Log, f64::ln)?;
             let max_squeezed = max.squeeze()?;
             logged.add(&max_squeezed)
         }
@@ -1850,6 +2219,7 @@ impl Clone for Tensor {
             shape: self.shape.clone(),
             strides: self.strides.clone(),
             storage_offset: self.storage_offset,
+            grad_meta: Arc::new((*self.grad_meta).clone()),
         }
     }
 }
@@ -1926,7 +2296,12 @@ fn storage_from_f64_vec(dtype: DType, values: &mut [f64]) -> Result<Storage> {
     Ok(storage)
 }
 
-fn binary_op(left: &Tensor, right: &Tensor, operation: impl Fn(f64, f64) -> f64) -> Result<Tensor> {
+fn binary_op(
+    left: &Tensor,
+    right: &Tensor,
+    op: GradOp,
+    operation: impl Fn(f64, f64) -> f64,
+) -> Result<Tensor> {
     if left.dtype() != right.dtype() {
         return Err(Error::new(
             ErrorKind::DtypeMismatch,
@@ -1942,7 +2317,446 @@ fn binary_op(left: &Tensor, right: &Tensor, operation: impl Fn(f64, f64) -> f64)
         .map(|(&a, b)| operation(a, b))
         .collect();
     let storage = storage_from_f64_vec(left.dtype(), &mut values.clone())?;
-    Tensor::from_storage(storage, shape)
+    let mut result = Tensor::from_storage(storage, shape)?;
+    attach_binary_grad(&mut result, left, right, op);
+    Ok(result)
+}
+
+fn attach_binary_grad(result: &mut Tensor, left: &Tensor, right: &Tensor, op: GradOp) {
+    if !grad_enabled() || (!left.requires_grad() && !right.requires_grad()) {
+        return;
+    }
+    let mut meta = (*result.grad_meta).clone();
+    meta.requires_grad = true;
+    meta.is_leaf = false;
+    let id = result.grad_meta.id;
+    meta.grad_fn = Some(Arc::new(GradNode {
+        id,
+        op,
+        inputs: vec![Arc::new(left.clone()), Arc::new(right.clone())],
+    }));
+    result.grad_meta = Arc::new(meta);
+}
+
+fn attach_unary_grad(result: &mut Tensor, input: &Tensor, op: GradOp) {
+    attach_unary_grad_with_meta(result, input, op);
+}
+
+fn attach_unary_grad_with_meta(result: &mut Tensor, input: &Tensor, op: GradOp) {
+    if !grad_enabled() || !input.requires_grad() {
+        return;
+    }
+    let mut meta = (*result.grad_meta).clone();
+    meta.requires_grad = true;
+    meta.is_leaf = false;
+    let id = result.grad_meta.id;
+    meta.grad_fn = Some(Arc::new(GradNode {
+        id,
+        op,
+        inputs: vec![Arc::new(input.clone())],
+    }));
+    result.grad_meta = Arc::new(meta);
+}
+
+fn unbroadcast_gradient(gradient: &Tensor, input: &Tensor) -> Result<Tensor> {
+    if input.shape.is_scalar() {
+        let mut values = vec![gradient.as_f64_vec().iter().copied().sum()];
+        let storage = storage_from_f64_vec(input.dtype(), &mut values)?;
+        return Tensor::from_storage(storage, Shape::scalar());
+    }
+    let output_dims = gradient.shape.dims();
+    let input_dims = input.shape.dims();
+    if output_dims.len() < input_dims.len() {
+        return Err(Error::new(
+            ErrorKind::InvalidShape,
+            "gradient rank is smaller than input rank",
+        ));
+    }
+    let offset = output_dims.len() - input_dims.len();
+    let mut values = vec![0.0; input.numel()];
+    let output_strides = Strides::contiguous(gradient.shape());
+    let input_strides = Strides::contiguous(input.shape());
+    for flat in 0..gradient.numel() {
+        let mut remainder = flat;
+        let mut output_coords = vec![0usize; output_dims.len()];
+        for (axis, coordinate) in output_coords.iter_mut().enumerate() {
+            *coordinate = remainder / output_strides.values()[axis];
+            remainder %= output_strides.values()[axis];
+        }
+        let mut input_coords = vec![0usize; input_dims.len()];
+        for axis in 0..input_dims.len() {
+            let output_axis = offset + axis;
+            input_coords[axis] = if input_dims[axis] == 1 {
+                0
+            } else {
+                output_coords[output_axis]
+            };
+        }
+        let input_flat = input_coords
+            .iter()
+            .enumerate()
+            .fold(0usize, |index, (axis, &coordinate)| {
+                index + coordinate * input_strides.values()[axis]
+            });
+        values[input_flat] += gradient.as_f64_vec()[flat];
+    }
+    let storage = storage_from_f64_vec(input.dtype(), &mut values)?;
+    Tensor::from_storage(storage, input.shape.clone())
+}
+
+fn accumulate_gradient(input: &Tensor, gradient: Tensor) -> Result<()> {
+    if !input.grad_meta.requires_grad {
+        return Ok(());
+    }
+    if input.grad_meta.is_leaf {
+        let mut guard = input
+            .grad_meta
+            .grad
+            .lock()
+            .map_err(|_| Error::new(ErrorKind::InternalInvariant, "gradient lock poisoned"))?;
+        match guard.as_ref() {
+            Some(existing) => {
+                let added = existing.as_ref().add(&gradient)?;
+                *guard = Some(Arc::new(added));
+            }
+            None => *guard = Some(Arc::new(gradient)),
+        }
+    }
+    Ok(())
+}
+
+fn propagate_grad(
+    input: &Arc<Tensor>,
+    gradient: Tensor,
+    grad_map: &mut std::collections::HashMap<u64, Tensor>,
+) -> Result<()> {
+    if input.grad_meta.requires_grad {
+        accumulate_gradient(input, gradient.clone())?;
+        grad_map
+            .entry(input.grad_meta.id)
+            .and_modify(|existing| {
+                if let Ok(added) = existing.add(&gradient) {
+                    *existing = added;
+                }
+            })
+            .or_insert(gradient);
+    }
+    Ok(())
+}
+
+fn apply_backward(
+    node: &GradNode,
+    upstream: &Tensor,
+    grad_map: &mut std::collections::HashMap<u64, Tensor>,
+) -> Result<()> {
+    match &node.op {
+        GradOp::Add => {
+            let left = &node.inputs[0];
+            let right = &node.inputs[1];
+            let left_grad = unbroadcast_gradient(upstream, left)?;
+            let right_grad = unbroadcast_gradient(upstream, right)?;
+            propagate_grad(left, left_grad, grad_map)?;
+            propagate_grad(right, right_grad, grad_map)?;
+        }
+        GradOp::Sub => {
+            let left = &node.inputs[0];
+            let right = &node.inputs[1];
+            let left_grad = unbroadcast_gradient(upstream, left)?;
+            let neg_values = right_grad_values(upstream)?;
+            let right_grad = unbroadcast_gradient(
+                &Tensor::from_f64_for_autograd(
+                    upstream.dtype(),
+                    &neg_values,
+                    upstream.shape.clone(),
+                )?,
+                right,
+            )?;
+            propagate_grad(left, left_grad, grad_map)?;
+            propagate_grad(right, right_grad, grad_map)?;
+        }
+        GradOp::Mul => {
+            let left = &node.inputs[0];
+            let right = &node.inputs[1];
+            let up_values = upstream.as_f64_vec();
+            let right_values = right.broadcast_values(upstream.shape())?;
+            let left_values = left.broadcast_values(upstream.shape())?;
+            let left_partial: Vec<f64> = up_values
+                .iter()
+                .zip(right_values)
+                .map(|(&up, right)| up * right)
+                .collect();
+            let right_partial: Vec<f64> = up_values
+                .iter()
+                .zip(left_values)
+                .map(|(&up, left)| up * left)
+                .collect();
+            let left_partial = Tensor::from_f64_for_autograd(
+                upstream.dtype(),
+                &left_partial,
+                upstream.shape.clone(),
+            )?;
+            let right_partial = Tensor::from_f64_for_autograd(
+                upstream.dtype(),
+                &right_partial,
+                upstream.shape.clone(),
+            )?;
+            let left_grad = unbroadcast_gradient(&left_partial, left)?;
+            let right_grad = unbroadcast_gradient(&right_partial, right)?;
+            propagate_grad(left, left_grad, grad_map)?;
+            propagate_grad(right, right_grad, grad_map)?;
+        }
+        GradOp::Div => {
+            let left = &node.inputs[0];
+            let right = &node.inputs[1];
+            let up_values = upstream.as_f64_vec();
+            let left_values = left.broadcast_values(upstream.shape())?;
+            let right_values = right.broadcast_values(upstream.shape())?;
+            let left_partial: Vec<f64> = up_values
+                .iter()
+                .zip(right_values.iter())
+                .map(|(&up, &right)| up / right)
+                .collect();
+            let right_partial: Vec<f64> = up_values
+                .iter()
+                .zip(left_values.iter())
+                .zip(right_values.iter())
+                .map(|((&up, left), &right)| -up * left / (right * right))
+                .collect();
+            let left_partial = Tensor::from_f64_for_autograd(
+                upstream.dtype(),
+                &left_partial,
+                upstream.shape.clone(),
+            )?;
+            let right_partial = Tensor::from_f64_for_autograd(
+                upstream.dtype(),
+                &right_partial,
+                upstream.shape.clone(),
+            )?;
+            let left_grad = unbroadcast_gradient(&left_partial, left)?;
+            let right_grad = unbroadcast_gradient(&right_partial, right)?;
+            propagate_grad(left, left_grad, grad_map)?;
+            propagate_grad(right, right_grad, grad_map)?;
+        }
+        GradOp::Neg => {
+            let input = &node.inputs[0];
+            let mut values = upstream.as_f64_vec();
+            for value in &mut values {
+                *value = -*value;
+            }
+            let gradient =
+                Tensor::from_f64_for_autograd(upstream.dtype(), &values, upstream.shape.clone())?;
+            let gradient = unbroadcast_gradient(&gradient, input)?;
+            propagate_grad(input, gradient, grad_map)?;
+        }
+        GradOp::ScalarAdd(_) => {
+            let input = &node.inputs[0];
+            let gradient = unbroadcast_gradient(upstream, input)?;
+            propagate_grad(input, gradient, grad_map)?;
+        }
+        GradOp::ScalarMul(scalar) => {
+            let input = &node.inputs[0];
+            let scalar = scalar_to_f64(*scalar);
+            let mut values = upstream.as_f64_vec();
+            for value in &mut values {
+                *value *= scalar;
+            }
+            let gradient =
+                Tensor::from_f64_for_autograd(upstream.dtype(), &values, upstream.shape.clone())?;
+            let gradient = unbroadcast_gradient(&gradient, input)?;
+            propagate_grad(input, gradient, grad_map)?;
+        }
+        GradOp::Exp => {
+            let input = &node.inputs[0];
+            let output_values = input.exp()?.as_f64_vec();
+            let up_values = upstream.as_f64_vec();
+            let values: Vec<f64> = up_values
+                .iter()
+                .zip(output_values)
+                .map(|(&up, output)| up * output)
+                .collect();
+            let gradient =
+                Tensor::from_f64_for_autograd(upstream.dtype(), &values, upstream.shape.clone())?;
+            let gradient = unbroadcast_gradient(&gradient, input)?;
+            propagate_grad(input, gradient, grad_map)?;
+        }
+        GradOp::Log => {
+            let input = &node.inputs[0];
+            let input_values = input.broadcast_values(upstream.shape())?;
+            let up_values = upstream.as_f64_vec();
+            let values: Vec<f64> = up_values
+                .iter()
+                .zip(input_values)
+                .map(|(&up, input)| up / input)
+                .collect();
+            let gradient =
+                Tensor::from_f64_for_autograd(upstream.dtype(), &values, upstream.shape.clone())?;
+            let gradient = unbroadcast_gradient(&gradient, input)?;
+            propagate_grad(input, gradient, grad_map)?;
+        }
+        GradOp::Tanh => {
+            let input = &node.inputs[0];
+            let output = input.tanh()?;
+            let output_values = output.as_f64_vec();
+            let up_values = upstream.as_f64_vec();
+            let values: Vec<f64> = up_values
+                .iter()
+                .zip(output_values)
+                .map(|(&up, output)| up * (1.0 - output * output))
+                .collect();
+            let gradient =
+                Tensor::from_f64_for_autograd(upstream.dtype(), &values, upstream.shape.clone())?;
+            let gradient = unbroadcast_gradient(&gradient, input)?;
+            propagate_grad(input, gradient, grad_map)?;
+        }
+        GradOp::Sqrt => {
+            let input = &node.inputs[0];
+            let output = input.sqrt()?;
+            let up_values = upstream.as_f64_vec();
+            let output_values = output.broadcast_values(upstream.shape())?;
+            let values: Vec<f64> = up_values
+                .iter()
+                .zip(output_values)
+                .map(|(&up, output)| up / (2.0 * output))
+                .collect();
+            let gradient =
+                Tensor::from_f64_for_autograd(upstream.dtype(), &values, upstream.shape.clone())?;
+            let gradient = unbroadcast_gradient(&gradient, input)?;
+            propagate_grad(input, gradient, grad_map)?;
+        }
+        GradOp::Pow(exponent) => {
+            let input = &node.inputs[0];
+            let exponent = scalar_to_f64(*exponent);
+            let input_values = input.broadcast_values(upstream.shape())?;
+            let up_values = upstream.as_f64_vec();
+            let values: Vec<f64> = up_values
+                .iter()
+                .zip(input_values)
+                .map(|(&up, input)| up * exponent * input.powf(exponent - 1.0))
+                .collect();
+            let gradient =
+                Tensor::from_f64_for_autograd(upstream.dtype(), &values, upstream.shape.clone())?;
+            let gradient = unbroadcast_gradient(&gradient, input)?;
+            propagate_grad(input, gradient, grad_map)?;
+        }
+        GradOp::Sin => {
+            let input = &node.inputs[0];
+            let cos_values = input.cos()?.broadcast_values(upstream.shape())?;
+            let values: Vec<f64> = upstream
+                .as_f64_vec()
+                .iter()
+                .zip(cos_values)
+                .map(|(&up, cos)| up * cos)
+                .collect();
+            let gradient =
+                Tensor::from_f64_for_autograd(upstream.dtype(), &values, upstream.shape.clone())?;
+            let gradient = unbroadcast_gradient(&gradient, input)?;
+            propagate_grad(input, gradient, grad_map)?;
+        }
+        GradOp::Cos => {
+            let input = &node.inputs[0];
+            let sin_values = input.sin()?.broadcast_values(upstream.shape())?;
+            let values: Vec<f64> = upstream
+                .as_f64_vec()
+                .iter()
+                .zip(sin_values)
+                .map(|(&up, sin)| -up * sin)
+                .collect();
+            let gradient =
+                Tensor::from_f64_for_autograd(upstream.dtype(), &values, upstream.shape.clone())?;
+            let gradient = unbroadcast_gradient(&gradient, input)?;
+            propagate_grad(input, gradient, grad_map)?;
+        }
+        GradOp::Matmul => {
+            let left = &node.inputs[0];
+            let right = &node.inputs[1];
+            if left.shape.rank() == 2 && right.shape.rank() == 2 {
+                let right_t = right.transpose(0, 1)?;
+                let left_t = left.transpose(0, 1)?;
+                let left_grad = upstream.matmul(&right_t)?;
+                let right_grad = left_t.matmul(upstream)?;
+                propagate_grad(left, left_grad, grad_map)?;
+                propagate_grad(right, right_grad, grad_map)?;
+            } else if left.shape.rank() == 1 && right.shape.rank() == 1 {
+                let left_grad = right.mul_scalar(upstream.as_f64_vec()[0])?;
+                let right_grad = left.mul_scalar(upstream.as_f64_vec()[0])?;
+                propagate_grad(left, left_grad, grad_map)?;
+                propagate_grad(right, right_grad, grad_map)?;
+            }
+        }
+        GradOp::Reshape => {
+            let input = &node.inputs[0];
+            let values = upstream.as_f64_vec();
+            let gradient =
+                Tensor::from_f64_for_autograd(upstream.dtype(), &values, input.shape.clone())?;
+            propagate_grad(input, gradient, grad_map)?;
+        }
+        GradOp::Sum => {
+            let input = &node.inputs[0];
+            let mut values = vec![0.0; input.numel()];
+            let up_values = upstream.as_f64_vec();
+            let upstream_value = up_values.first().copied().unwrap_or(0.0);
+            values.fill(upstream_value);
+            let gradient =
+                Tensor::from_f64_for_autograd(input.dtype(), &values, input.shape.clone())?;
+            propagate_grad(input, gradient, grad_map)?;
+        }
+        GradOp::SumDim { dim, keepdim } => {
+            let input = &node.inputs[0];
+            let mut values = vec![0.0; input.numel()];
+            for (flat, value) in values.iter_mut().enumerate() {
+                let mut coords = vec![0usize; input.shape.rank()];
+                let strides = Strides::contiguous(input.shape());
+                let mut remainder = flat;
+                for (axis, coordinate) in coords.iter_mut().enumerate() {
+                    *coordinate = remainder / strides.values()[axis];
+                    remainder %= strides.values()[axis];
+                }
+                let mut reduced_coords = coords.clone();
+                reduced_coords[*dim] = 0;
+                if *keepdim {
+                    let grad_shape = upstream.shape.clone();
+                    let grad_strides = Strides::contiguous(&grad_shape);
+                    let mut grad_remainder = reduced_coords.iter().enumerate().fold(
+                        0usize,
+                        |index, (axis, &coordinate)| {
+                            index + coordinate * grad_strides.values()[axis]
+                        },
+                    );
+                    grad_remainder = grad_remainder.min(upstream.numel().saturating_sub(1));
+                    *value = upstream.as_f64_vec()[grad_remainder];
+                } else {
+                    let grad_shape = upstream.shape.clone();
+                    let grad_strides = Strides::contiguous(&grad_shape);
+                    let mut output_coords = reduced_coords.clone();
+                    output_coords.remove(*dim);
+                    let grad_flat = output_coords.iter().enumerate().fold(
+                        0usize,
+                        |index, (axis, &coordinate)| {
+                            if axis < grad_strides.values().len() {
+                                index + coordinate * grad_strides.values()[axis]
+                            } else {
+                                index
+                            }
+                        },
+                    );
+                    *value = upstream.as_f64_vec()[grad_flat];
+                }
+            }
+            let gradient =
+                Tensor::from_f64_for_autograd(input.dtype(), &values, input.shape.clone())?;
+            propagate_grad(input, gradient, grad_map)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn right_grad_values(upstream: &Tensor) -> Result<Vec<f64>> {
+    Ok(upstream
+        .as_f64_vec()
+        .into_iter()
+        .map(|value| -value)
+        .collect())
 }
 
 fn binary_bool_op(
@@ -1970,6 +2784,7 @@ fn binary_bool_op(
 fn scalar_op(
     tensor: &Tensor,
     scalar: Scalar,
+    op: GradOp,
     operation: impl Fn(f64, f64) -> f64,
 ) -> Result<Tensor> {
     let scalar = scalar_to_f64(scalar);
@@ -1979,13 +2794,17 @@ fn scalar_op(
         .map(|&value| operation(value, scalar))
         .collect();
     let storage = storage_from_f64_vec(tensor.dtype(), &mut values.clone())?;
-    Tensor::from_storage(storage, tensor.shape.clone())
+    let mut result = Tensor::from_storage(storage, tensor.shape.clone())?;
+    attach_unary_grad(&mut result, tensor, op);
+    Ok(result)
 }
 
-fn unary_op(tensor: &Tensor, operation: impl Fn(f64) -> f64) -> Result<Tensor> {
+fn unary_op(tensor: &Tensor, op: GradOp, operation: impl Fn(f64) -> f64) -> Result<Tensor> {
     let mut values: Vec<f64> = tensor.as_f64_vec().iter().copied().map(operation).collect();
     let storage = storage_from_f64_vec(tensor.dtype(), &mut values)?;
-    Tensor::from_storage(storage, tensor.shape.clone())
+    let mut result = Tensor::from_storage(storage, tensor.shape.clone())?;
+    attach_unary_grad(&mut result, tensor, op);
+    Ok(result)
 }
 
 impl Tensor {
@@ -2299,6 +3118,59 @@ mod tests {
         assert_eq!(
             left.pow(2.0).unwrap().as_f64_vec(),
             vec![1.0, 4.0, 9.0, 16.0]
+        );
+    }
+
+    #[test]
+    fn arithmetic_backward_accumulates_leaf_gradients() {
+        let mut x = Tensor::from_slice_f32(&[2.0, 3.0], [2]).unwrap();
+        x = x.requires_grad_(true).unwrap();
+        let y = x.mul(&x).unwrap();
+        y.sum_tensor().unwrap().backward().unwrap();
+        assert_eq!(x.grad().unwrap().as_f64_vec(), vec![4.0, 6.0]);
+    }
+
+    #[test]
+    fn mse_and_matmul_backward() {
+        let mut weight = Tensor::from_slice_f32(&[1.0, 2.0], [2, 1]).unwrap();
+        weight = weight.requires_grad_(true).unwrap();
+        let input = Tensor::from_slice_f32(&[1.0, 2.0, 3.0, 4.0], [2, 2]).unwrap();
+        let target = Tensor::from_slice_f32(&[0.0, 3.0], [2, 1]).unwrap();
+        let prediction = input.matmul(&weight).unwrap();
+        let mse = prediction
+            .sub(&target)
+            .unwrap()
+            .pow(2.0)
+            .unwrap()
+            .sum_tensor()
+            .unwrap();
+        mse.mul_scalar(1.0 / prediction.numel() as f64)
+            .unwrap()
+            .backward()
+            .unwrap();
+        assert!(weight.grad().is_some());
+    }
+
+    #[test]
+    fn no_grad_detach_and_reshape_backward() {
+        let mut x = Tensor::from_slice_f32(&[1.0, 2.0, 3.0, 4.0], [2, 2]).unwrap();
+        x = x.requires_grad_(true).unwrap();
+        let detached = x.detach();
+        assert!(!detached.requires_grad());
+
+        let result = {
+            let _guard = no_grad();
+            x.mul(&x).unwrap()
+        };
+        assert!(!result.requires_grad());
+
+        let mut reshape_input = Tensor::from_slice_f32(&[1.0, 2.0, 3.0, 4.0], [2, 2]).unwrap();
+        reshape_input = reshape_input.requires_grad_(true).unwrap();
+        let reshaped = reshape_input.reshape([4]).unwrap();
+        reshaped.sum_tensor().unwrap().backward().unwrap();
+        assert_eq!(
+            reshape_input.grad().unwrap().as_f64_vec(),
+            vec![1.0, 1.0, 1.0, 1.0]
         );
     }
 

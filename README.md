@@ -13,7 +13,7 @@ Phase 0 exit criteria are satisfied.
 |---|---|
 | Workspace and crate boundaries | unstable |
 | Tensor and CPU kernels | experimental |
-| Autograd | unsupported |
+| Autograd | experimental |
 | Neural networks | unsupported |
 | Data and serialization | unsupported |
 | CUDA and MPS | unsupported |

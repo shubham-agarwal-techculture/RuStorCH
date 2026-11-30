@@ -12,7 +12,7 @@ api:
       rng: experimental
       matmul: experimental
   autograd:
-    status: unsupported
+    status: experimental
   nn:
     status: unsupported
   data:
