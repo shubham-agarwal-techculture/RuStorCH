@@ -1,0 +1,84 @@
+# Rust
+/target/
+**/*.rs.bk
+*.pdb
+Cargo.lock
+
+# IDEs and editors
+.vscode/
+.idea/
+*.code-workspace
+*.sublime-project
+*.sublime-workspace
+*.swp
+*.swo
+
+# OS metadata
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Build and runtime artifacts
+dist/
+build/
+out/
+*.log
+*.tmp
+*.cache
+*.so
+*.dylib
+*.dll
+*.exe
+*.lib
+*.a
+*.o
+
+# Python tooling
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+.env.*
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# Rust/ML reports and benchmark output
+coverage/
+coverage.*
+lcov.info
+proptest-regressions/
+criterion/
+benchmarks/output/
+benchmark-results/
+reports/
+profile/
+traces/
+*.profraw
+*.prof
+
+# Models and datasets
+*.ckpt
+*.checkpoint
+*.onnx
+*.pt
+*.pth
+*.safetensors
+*.npy
+*.npz
+datasets/
+data/
+checkpoints/
+
+# Container and secrets
+.dockerignore
+*.env
+*.secret
+*.pem
+*.key
+
+# Documentation
+doc/
+book/
