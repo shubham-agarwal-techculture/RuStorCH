@@ -3,5 +3,5 @@
 /// Returns the current implementation status.
 #[must_use]
 pub fn status() -> rustorch_core::Status {
-    rustorch_core::Status::Unsupported
+    rustorch_core::Status::Experimental
 }

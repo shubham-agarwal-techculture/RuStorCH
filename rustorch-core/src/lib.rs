@@ -110,6 +110,333 @@ impl std::error::Error for Error {}
 /// A `RuStorCH` result type.
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Dense tensor layouts supported by `RuStorCH`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Layout {
+    /// Dense tensors with shape and strides.
+    Strided,
+    /// Sparse layouts reserved for later phases.
+    Sparse,
+    /// Quantized layouts reserved for later phases.
+    Quantized,
+}
+
+/// Tensor compute devices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Device {
+    /// Host CPU memory.
+    Cpu,
+}
+
+/// Dense dtypes implemented in the tensor foundation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DType {
+    /// Boolean values.
+    Bool,
+    /// Signed 8-bit integers.
+    Int8,
+    /// Unsigned 8-bit integers.
+    UInt8,
+    /// Signed 16-bit integers.
+    Int16,
+    /// Unsigned 16-bit integers.
+    UInt16,
+    /// Signed 32-bit integers.
+    Int32,
+    /// Unsigned 32-bit integers.
+    UInt32,
+    /// Signed 64-bit integers.
+    Int64,
+    /// Unsigned 64-bit integers.
+    UInt64,
+    /// IEEE-style 16-bit floating-point metadata and storage.
+    Float16,
+    /// `BFloat16` floating-point metadata and storage.
+    BFloat16,
+    /// 32-bit floating-point values.
+    Float32,
+    /// 64-bit floating-point values.
+    Float64,
+}
+
+impl DType {
+    #[must_use]
+    /// Returns the stable dtype name.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Bool => "bool",
+            Self::Int8 => "int8",
+            Self::UInt8 => "uint8",
+            Self::Int16 => "int16",
+            Self::UInt16 => "uint16",
+            Self::Int32 => "int32",
+            Self::UInt32 => "uint32",
+            Self::Int64 => "int64",
+            Self::UInt64 => "uint64",
+            Self::Float16 => "float16",
+            Self::BFloat16 => "bfloat16",
+            Self::Float32 => "float32",
+            Self::Float64 => "float64",
+        }
+    }
+
+    #[must_use]
+    /// Returns the dtype byte size.
+    pub const fn element_size(self) -> usize {
+        match self {
+            Self::Bool | Self::Int8 | Self::UInt8 => 1,
+            Self::Int16 | Self::UInt16 | Self::Float16 | Self::BFloat16 => 2,
+            Self::Int32 | Self::UInt32 | Self::Float32 => 4,
+            Self::Int64 | Self::UInt64 | Self::Float64 => 8,
+        }
+    }
+
+    #[must_use]
+    /// Reports whether this dtype is floating-point.
+    pub const fn is_float(self) -> bool {
+        matches!(
+            self,
+            Self::Float16 | Self::BFloat16 | Self::Float32 | Self::Float64
+        )
+    }
+
+    #[must_use]
+    /// Reports whether this dtype is an integer.
+    pub const fn is_integer(self) -> bool {
+        matches!(
+            self,
+            Self::Int8
+                | Self::UInt8
+                | Self::Int16
+                | Self::UInt16
+                | Self::Int32
+                | Self::UInt32
+                | Self::Int64
+                | Self::UInt64
+        )
+    }
+}
+
+impl fmt::Display for DType {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.name())
+    }
+}
+
+/// A scalar supported by tensor constructors and fill operations.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Scalar {
+    /// Boolean scalar.
+    Bool(bool),
+    /// Signed scalar.
+    Int(i64),
+    /// Unsigned scalar.
+    UInt(u64),
+    /// Floating-point scalar.
+    Float(f64),
+}
+
+impl From<bool> for Scalar {
+    fn from(value: bool) -> Self {
+        Self::Bool(value)
+    }
+}
+
+impl From<i64> for Scalar {
+    fn from(value: i64) -> Self {
+        Self::Int(value)
+    }
+}
+
+impl From<i32> for Scalar {
+    fn from(value: i32) -> Self {
+        Self::Int(i64::from(value))
+    }
+}
+
+impl From<u64> for Scalar {
+    fn from(value: u64) -> Self {
+        Self::UInt(value)
+    }
+}
+
+impl From<u32> for Scalar {
+    fn from(value: u32) -> Self {
+        Self::UInt(u64::from(value))
+    }
+}
+
+impl From<f64> for Scalar {
+    fn from(value: f64) -> Self {
+        Self::Float(value)
+    }
+}
+
+impl From<f32> for Scalar {
+    fn from(value: f32) -> Self {
+        Self::Float(f64::from(value))
+    }
+}
+
+/// Dense tensor shape.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Shape {
+    dimensions: Vec<usize>,
+}
+
+impl Shape {
+    /// Creates a shape, rejecting no dimensions except platform overflow.
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::InvalidShape`] when element count overflow occurs.
+    pub fn new(dimensions: impl Into<Vec<usize>>) -> Result<Self> {
+        let dimensions = dimensions.into();
+        let mut numel = 1usize;
+        for &dimension in &dimensions {
+            numel = numel.checked_mul(dimension).ok_or_else(|| {
+                Error::new(ErrorKind::InvalidShape, "shape element count overflow")
+            })?;
+        }
+        Ok(Self { dimensions })
+    }
+
+    /// Creates a scalar shape.
+    #[must_use]
+    pub fn scalar() -> Self {
+        Self {
+            dimensions: Vec::new(),
+        }
+    }
+
+    /// Returns the dimensions.
+    #[must_use]
+    pub fn dims(&self) -> &[usize] {
+        &self.dimensions
+    }
+
+    /// Returns the rank.
+    #[must_use]
+    pub fn rank(&self) -> usize {
+        self.dimensions.len()
+    }
+
+    /// Reports whether this shape represents a scalar.
+    #[must_use]
+    pub fn is_scalar(&self) -> bool {
+        self.dimensions.is_empty()
+    }
+
+    /// Returns the element count.
+    #[must_use]
+    pub fn numel(&self) -> usize {
+        if self.dimensions.is_empty() {
+            1
+        } else {
+            self.dimensions
+                .iter()
+                .try_fold(1usize, |a, &b| a.checked_mul(b))
+                .unwrap_or(0)
+        }
+    }
+
+    /// Reports whether any dimension is zero.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.dimensions.contains(&0)
+    }
+}
+
+impl From<usize> for Shape {
+    fn from(value: usize) -> Self {
+        Self {
+            dimensions: vec![value],
+        }
+    }
+}
+
+/// Dense tensor strides.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Strides {
+    values: Vec<usize>,
+}
+
+impl Strides {
+    /// Calculates contiguous strides from a shape.
+    #[must_use]
+    pub fn contiguous(shape: &Shape) -> Self {
+        let mut values = vec![1usize; shape.rank()];
+        let mut stride = 1usize;
+        for dimension in (0..shape.rank()).rev() {
+            values[dimension] = stride;
+            stride = stride.saturating_mul(shape.dims()[dimension]);
+        }
+        Self { values }
+    }
+
+    /// Returns stride values.
+    #[must_use]
+    pub fn values(&self) -> &[usize] {
+        &self.values
+    }
+
+    /// Creates strides from explicit values.
+    #[must_use]
+    pub fn from_values(values: Vec<usize>) -> Self {
+        Self { values }
+    }
+
+    /// Calculates whether these strides describe a contiguous layout.
+    #[must_use]
+    pub fn is_contiguous(&self, shape: &Shape) -> bool {
+        if shape.is_scalar() {
+            return true;
+        }
+        if shape.is_empty() {
+            return true;
+        }
+        let expected = Self::contiguous(shape);
+        if expected.values == self.values {
+            return true;
+        }
+
+        let mut stride = 1usize;
+        for dimension in (0..shape.rank()).rev() {
+            let size = shape.dims()[dimension];
+            if size == 1 {
+                continue;
+            }
+            if self.values[dimension] != stride {
+                return false;
+            }
+            stride = stride.saturating_mul(size);
+        }
+        true
+    }
+}
+
+/// Tensor construction options.
+#[derive(Debug, Clone, Copy)]
+pub struct TensorOptions {
+    /// Tensor dtype.
+    pub dtype: DType,
+    /// Tensor device.
+    pub device: Device,
+    /// Tensor layout.
+    pub layout: Layout,
+}
+
+impl TensorOptions {
+    #[must_use]
+    /// Creates CPU strided options for a dtype.
+    pub const fn with_dtype(dtype: DType) -> Self {
+        Self {
+            dtype,
+            device: Device::Cpu,
+            layout: Layout::Strided,
+        }
+    }
+}
+
 /// An environment-independent benchmark or differential report header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportHeader {

@@ -9,6 +9,9 @@ pub use rustorch_nn as nn;
 pub use rustorch_optim as optim;
 pub use rustorch_tensor as tensor;
 
+pub use rustorch_core::{DType, Device, Layout, Scalar, Shape, Strides, TensorOptions};
+pub use rustorch_tensor::Tensor;
+
 #[cfg(feature = "compile")]
 pub use rustorch_compile as compile;
 #[cfg(feature = "cpu")]

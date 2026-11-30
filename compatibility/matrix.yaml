@@ -1,7 +1,7 @@
 schema_version: 1
 api:
   tensor:
-    status: unsupported
+    status: experimental
   autograd:
     status: unsupported
   nn:
@@ -18,7 +18,7 @@ api:
     status: unsupported
 backends:
   cpu:
-    status: unsupported
+    status: experimental
   cuda:
     status: unsupported
   mps:

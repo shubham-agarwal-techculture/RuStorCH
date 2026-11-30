@@ -12,7 +12,7 @@ Phase 0 exit criteria are satisfied.
 | Area | Status |
 |---|---|
 | Workspace and crate boundaries | unstable |
-| Tensor and CPU kernels | unsupported |
+| Tensor and CPU kernels | experimental |
 | Autograd | unsupported |
 | Neural networks | unsupported |
 | Data and serialization | unsupported |
