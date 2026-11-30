@@ -1,0 +1,38 @@
+[package]
+name = "rustorch"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = ["cpu", "serialize"]
+cpu = ["dep:rustorch-cpu"]
+serialize = ["dep:rustorch-serialize"]
+cuda = ["dep:rustorch-cuda"]
+mps = ["dep:rustorch-mps"]
+compile = ["dep:rustorch-compile"]
+distributed = ["dep:rustorch-distributed"]
+io = ["dep:rustorch-io"]
+profiling = ["dep:rustorch-profiling"]
+
+[dependencies]
+rustorch-core.workspace = true
+rustorch-tensor.workspace = true
+rustorch-autograd.workspace = true
+rustorch-nn.workspace = true
+rustorch-data.workspace = true
+rustorch-optim.workspace = true
+rustorch-cpu = { workspace = true, optional = true }
+rustorch-cuda = { path = "../rustorch-cuda", optional = true }
+rustorch-mps = { path = "../rustorch-mps", optional = true }
+rustorch-compile = { path = "../rustorch-compile", optional = true }
+rustorch-distributed = { path = "../rustorch-distributed", optional = true }
+rustorch-serialize = { workspace = true, optional = true }
+rustorch-io = { path = "../rustorch-io", optional = true }
+rustorch-profiling = { workspace = true, optional = true }
+
+[lints]
+workspace = true

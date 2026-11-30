@@ -1,0 +1,25 @@
+schema_version: 1
+api:
+  tensor:
+    status: unsupported
+  autograd:
+    status: unsupported
+  nn:
+    status: unsupported
+  data:
+    status: unsupported
+  optim:
+    status: unsupported
+  serialize:
+    status: unsupported
+  compile:
+    status: unsupported
+  distributed:
+    status: unsupported
+backends:
+  cpu:
+    status: unsupported
+  cuda:
+    status: unsupported
+  mps:
+    status: unsupported

@@ -1,0 +1,68 @@
+[workspace]
+resolver = "2"
+members = [
+  "rustorch-core",
+  "rustorch-tensor",
+  "rustorch-autograd",
+  "rustorch-nn",
+  "rustorch-data",
+  "rustorch-optim",
+  "rustorch-cpu",
+  "rustorch-cuda",
+  "rustorch-mps",
+  "rustorch-compile",
+  "rustorch-distributed",
+  "rustorch-serialize",
+  "rustorch-io",
+  "rustorch-profiling",
+  "rustorch-cli",
+  "rustorch",
+]
+default-members = [
+  "rustorch-core",
+  "rustorch-tensor",
+  "rustorch-autograd",
+  "rustorch-nn",
+  "rustorch-data",
+  "rustorch-optim",
+  "rustorch-cpu",
+  "rustorch-serialize",
+  "rustorch-profiling",
+  "rustorch",
+  "rustorch-cli",
+]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+authors = ["RuStorCH contributors"]
+repository = "https://example.invalid/rustorch"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = "warn"
+pedantic = "warn"
+
+[workspace.dependencies]
+rustorch-core = { path = "rustorch-core" }
+rustorch-tensor = { path = "rustorch-tensor" }
+rustorch-autograd = { path = "rustorch-autograd" }
+rustorch-nn = { path = "rustorch-nn" }
+rustorch-data = { path = "rustorch-data" }
+rustorch-optim = { path = "rustorch-optim" }
+rustorch-cpu = { path = "rustorch-cpu" }
+rustorch-serialize = { path = "rustorch-serialize" }
+rustorch-profiling = { path = "rustorch-profiling" }
+rustorch = { path = "rustorch" }
+
+[profile.dev]
+debug = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
