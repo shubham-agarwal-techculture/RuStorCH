@@ -126,6 +126,132 @@ pub enum Layout {
 pub enum Device {
     /// Host CPU memory.
     Cpu,
+    /// NVIDIA CUDA device.
+    Cuda(usize),
+    /// Apple Metal Performance Shaders device.
+    Mps(usize),
+}
+
+impl Device {
+    #[must_use]
+    /// Returns the stable backend name.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Cuda(_) => "cuda",
+            Self::Mps(_) => "mps",
+        }
+    }
+
+    #[must_use]
+    /// Returns the device index when the backend is accelerator-based.
+    pub const fn index(self) -> Option<usize> {
+        match self {
+            Self::Cpu => None,
+            Self::Cuda(index) | Self::Mps(index) => Some(index),
+        }
+    }
+
+    #[must_use]
+    /// Reports whether this device is accelerator-backed.
+    pub const fn is_accelerator(self) -> bool {
+        !matches!(self, Self::Cpu)
+    }
+}
+
+impl fmt::Display for Device {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(index) = self.index() {
+            write!(formatter, "{}:{index}", self.name())
+        } else {
+            formatter.write_str(self.name())
+        }
+    }
+}
+
+/// Backend implementations known to `RuStorCH`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BackendKind {
+    /// Host CPU backend.
+    Cpu,
+    /// NVIDIA CUDA backend.
+    Cuda,
+    /// Apple MPS/Metal backend.
+    Mps,
+}
+
+/// Hardware-independent backend capability description.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct BackendCapabilities {
+    /// Allocation and deallocation support.
+    pub allocation: bool,
+    /// Host/device copy support.
+    pub copies: bool,
+    /// Device synchronization support.
+    pub synchronization: bool,
+    /// Async stream support.
+    pub streams: bool,
+    /// Event support.
+    pub events: bool,
+    /// Elementwise kernels.
+    pub elementwise: bool,
+    /// Reduction kernels.
+    pub reductions: bool,
+    /// Matrix multiplication kernels.
+    pub gemm: bool,
+    /// Peer-to-peer accelerator access.
+    pub peer_access: bool,
+    /// Accelerator graph capture.
+    pub graph_capture: bool,
+}
+
+impl BackendCapabilities {
+    #[must_use]
+    /// CPU capability profile.
+    pub const fn cpu() -> Self {
+        Self {
+            allocation: true,
+            copies: true,
+            synchronization: true,
+            streams: false,
+            events: false,
+            elementwise: true,
+            reductions: true,
+            gemm: true,
+            peer_access: false,
+            graph_capture: false,
+        }
+    }
+
+    #[must_use]
+    /// Empty capability profile for an unavailable backend.
+    pub const fn unavailable() -> Self {
+        Self {
+            allocation: false,
+            copies: false,
+            synchronization: false,
+            streams: false,
+            events: false,
+            elementwise: false,
+            reductions: false,
+            gemm: false,
+            peer_access: false,
+            graph_capture: false,
+        }
+    }
+}
+
+/// Mixed-precision policy for float16/bfloat16 training.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MixedPrecisionPolicy {
+    /// Preserve float32 accumulation and parameters.
+    #[default]
+    Float32,
+    /// Automatically cast supported operations to lower precision.
+    Auto,
+    /// Automatically cast with explicit loss scaling.
+    AutoWithLossScale,
 }
 
 /// Dense dtypes implemented in the tensor foundation.
@@ -486,5 +612,15 @@ mod tests {
         assert_eq!(header.schema_version, 1);
         assert_eq!(header.engine, "rustorch");
         assert_eq!(header.commit, "test");
+    }
+
+    #[test]
+    fn accelerator_device_contract_is_typed() {
+        assert_eq!(Device::Cuda(0).name(), "cuda");
+        assert_eq!(Device::Cuda(0).index(), Some(0));
+        assert_eq!(Device::Cuda(0).to_string(), "cuda:0");
+        assert!(Device::Mps(1).is_accelerator());
+        assert!(BackendCapabilities::cpu().gemm);
+        assert!(!BackendCapabilities::unavailable().gemm);
     }
 }

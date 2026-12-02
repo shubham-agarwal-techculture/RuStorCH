@@ -2,10 +2,9 @@
 
 RuStorCH is a Rust-native deep-learning framework project based on the
 [implementation specification](./PYTORCH_RUST_SYSTEM_PROMPT.md).
-The repository is currently in Phase 0: it provides the workspace, engineering
-contracts, compatibility metadata, reference-test harness, and CI/release
-foundation. Tensor computation is intentionally not implemented until the
-Phase 0 exit criteria are satisfied.
+The repository has implemented through Phase 5. Phase 6 implementation and
+sign-off begin only after the remaining Phase 5 sign-off work is explicitly
+resolved.
 
 ## Project status
 
@@ -54,5 +53,12 @@ status rather than claiming a passing result.
 
 - [Detailed implementation plan](./RUSTORCH_PHASED_PLAN.md)
 - [Phase 0 implementation plan](./RUSTORCH_PHASE_0_PLAN.md)
+- [Phase 1 implementation plan](./RUSTORCH_PHASE_1_PLAN.md)
+- [Phase 2 implementation plan](./RUSTORCH_PHASE_2_PLAN.md)
+- [Phase 3 implementation plan](./RUSTORCH_PHASE_3_PLAN.md)
+- [Phase 4 implementation plan](./RUSTORCH_PHASE_4_PLAN.md)
+- [Phase 5 implementation plan](./RUSTORCH_PHASE_5_PLAN.md)
+- [Phase 6 implementation plan](./RUSTORCH_PHASE_6_PLAN.md)
 
-Phase 1 must not begin until every Phase 0 exit criterion passes.
+Phase 6 must not begin until the Phase 5 milestone and sign-off gate is
+resolved.

@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 rustorch-core.workspace = true
+rustorch-cpu.workspace = true
 
 [lints]
 workspace = true

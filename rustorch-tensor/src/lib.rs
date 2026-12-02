@@ -1284,12 +1284,26 @@ impl Tensor {
         Self::from_storage(storage, self.shape.clone())
     }
 
+    /// Transfers this tensor to a selected device.
+    ///
+    /// Accelerator transfer is not implemented; accelerator devices return a
+    /// typed unavailable-device error instead of silently copying to CPU.
+    pub fn to_device(&self, device: Device) -> Result<Self> {
+        if device == Device::Cpu {
+            return Ok(self.clone());
+        }
+        Err(Error::new(
+            ErrorKind::DeviceUnavailable,
+            format!("device {device} is not available in this build"),
+        ))
+    }
+
     /// Sums all elements.
     pub fn sum(&self) -> Result<f64> {
         if self.numel() == 0 {
             return Ok(0.0);
         }
-        Ok(self.as_f64_vec().iter().copied().sum())
+        Ok(rustorch_cpu::sum_f64(&self.as_f64_vec()))
     }
 
     /// Computes the sum and retains a tensor-valued autograd result.
@@ -1299,7 +1313,7 @@ impl Tensor {
             attach_unary_grad(&mut result, self, GradOp::Sum);
             return Ok(result);
         }
-        let mut result = Tensor::scalar(self.as_f64_vec().iter().copied().sum::<f64>())?;
+        let mut result = Tensor::scalar(rustorch_cpu::sum_f64(&self.as_f64_vec()))?;
         attach_unary_grad(&mut result, self, GradOp::Sum);
         Ok(result)
     }
@@ -1888,12 +1902,7 @@ impl Tensor {
                 "dot tensor lengths must match",
             ));
         }
-        let value: f64 = self
-            .as_f64_vec()
-            .iter()
-            .zip(rhs.as_f64_vec())
-            .map(|(left, right)| left * right)
-            .sum();
+        let value = rustorch_cpu::dot_f64(&self.as_f64_vec(), &rhs.as_f64_vec());
         let mut result = Self::scalar(value)?;
         attach_binary_grad(&mut result, self, rhs, GradOp::Matmul);
         Ok(result)
@@ -1954,16 +1963,7 @@ impl Tensor {
         let columns = rhs.shape.dims()[1];
         let left = self.as_f64_vec();
         let right = rhs.as_f64_vec();
-        let mut values = Vec::with_capacity(rows * columns);
-        for row in 0..rows {
-            for column in 0..columns {
-                let mut sum = 0.0;
-                for index in 0..inner {
-                    sum += left[row * inner + index] * right[index * columns + column];
-                }
-                values.push(sum);
-            }
-        }
+        let mut values = rustorch_cpu::gemm_f64(&left, &right, rows, inner, columns);
         let storage = storage_from_f64_vec(self.dtype(), &mut values)?;
         let mut result = Self::from_storage(storage, Shape::new(vec![rows, columns])?)?;
         attach_binary_grad(&mut result, self, rhs, GradOp::Matmul);
@@ -3016,6 +3016,14 @@ mod tests {
         assert_eq!(tensor.dtype(), DType::Float32);
         assert_eq!(tensor.get(&[1, 0]).unwrap(), 3.0);
         assert_eq!(tensor.numel(), 4);
+    }
+
+    #[test]
+    fn device_transfer_is_explicit_and_cpu_is_supported() {
+        let tensor = Tensor::from_slice_f32(&[1.0, 2.0], [2]).unwrap();
+        assert_eq!(tensor.to_device(Device::Cpu).unwrap().device(), Device::Cpu);
+        assert!(tensor.to_device(Device::Cuda(0)).is_err());
+        assert!(tensor.to_device(Device::Mps(0)).is_err());
     }
 
     #[test]

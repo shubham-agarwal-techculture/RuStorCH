@@ -28,7 +28,19 @@ api:
 backends:
   cpu:
     status: experimental
+    kernels:
+      elementwise: experimental
+      reductions: experimental
+      gemm: experimental
+      strided_fallback: experimental
+      pooling: experimental
   cuda:
     status: unsupported
+    runtime: unavailable
+    kernels: none
+    hardware: none
   mps:
     status: unsupported
+    runtime: unavailable
+    kernels: none
+    hardware: none

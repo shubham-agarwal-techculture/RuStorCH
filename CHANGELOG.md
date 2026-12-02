@@ -6,3 +6,7 @@
 - Added status, error, compatibility, and benchmark report foundations.
 - Added pinned PyTorch differential-test tooling.
 - Added CI and security configuration.
+- Added Phase 6 CPU backend capabilities, allocator statistics, blocked GEMM,
+  and device/capability contracts.
+- Added typed CUDA/MPS unavailable-device APIs and documented experimental
+  accelerator boundaries.
