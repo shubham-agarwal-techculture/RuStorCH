@@ -59,6 +59,7 @@ status rather than claiming a passing result.
 - [Phase 4 implementation plan](./RUSTORCH_PHASE_4_PLAN.md)
 - [Phase 5 implementation plan](./RUSTORCH_PHASE_5_PLAN.md)
 - [Phase 6 implementation plan](./RUSTORCH_PHASE_6_PLAN.md)
+- [Phase 7 implementation plan](./RUSTORCH_PHASE_7_PLAN.md)
 
 Phase 6 must not begin until the Phase 5 milestone and sign-off gate is
-resolved.
+resolved. Phase 7 begins only after the Phase 6 sign-off gate is resolved.

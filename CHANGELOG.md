@@ -10,3 +10,6 @@
   and device/capability contracts.
 - Added typed CUDA/MPS unavailable-device APIs and documented experimental
   accelerator boundaries.
+- Added Phase 7 COO sparse tensors, per-tensor quantization metadata, fake
+  quantization/dequantization, dtype-promotion contracts, complex/float8
+  capability types, and mixed-precision state contracts.

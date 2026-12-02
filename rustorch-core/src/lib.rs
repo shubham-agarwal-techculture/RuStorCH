@@ -115,10 +115,193 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Layout {
     /// Dense tensors with shape and strides.
     Strided,
-    /// Sparse layouts reserved for later phases.
+    /// Sparse coordinate/pointer layouts.
     Sparse,
-    /// Quantized layouts reserved for later phases.
+    /// Tensor storage with per-tensor or per-channel quantization metadata.
     Quantized,
+}
+
+/// Supported sparse representations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SparseFormat {
+    /// Row and column coordinates with explicit values.
+    Coo,
+    /// Compressed sparse row.
+    Csr,
+    /// Compressed sparse column.
+    Csc,
+}
+
+/// Quantized integer storage schemes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QuantizationScheme {
+    /// Affine quantization with a scale and zero point.
+    PerTensorAffine,
+    /// Symmetric quantization with a zero point of zero.
+    PerTensorSymmetric,
+    /// Affine quantization along one tensor axis.
+    PerChannelAffine,
+    /// Symmetric quantization along one tensor axis.
+    PerChannelSymmetric,
+}
+
+/// Quantized tensor metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuantizedMetadata {
+    /// Quantization scheme.
+    pub scheme: QuantizationScheme,
+    /// Per-tensor scale or one scale per channel.
+    pub scales: Vec<f64>,
+    /// Per-tensor zero point or one zero point per channel.
+    pub zero_points: Vec<i64>,
+    /// Quantized storage dtype.
+    pub quantized_dtype: DType,
+    /// Dequantized dtype.
+    pub dequantized_dtype: DType,
+    /// Axis for per-channel quantization.
+    pub axis: Option<usize>,
+}
+
+impl QuantizedMetadata {
+    /// Creates validated per-tensor metadata.
+    ///
+    /// # Errors
+    /// Returns an error for invalid scales, symmetric zero points, unsupported
+    /// quantized dtypes, or zero points outside the storage range.
+    pub fn per_tensor(
+        scheme: QuantizationScheme,
+        scale: f64,
+        zero_point: i64,
+        quantized_dtype: DType,
+        dequantized_dtype: DType,
+    ) -> Result<Self> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "quantization scale must be finite and positive",
+            ));
+        }
+        if !matches!(
+            scheme,
+            QuantizationScheme::PerTensorAffine | QuantizationScheme::PerTensorSymmetric
+        ) {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "per-tensor metadata requires a per-tensor scheme",
+            ));
+        }
+        if matches!(scheme, QuantizationScheme::PerTensorSymmetric) && zero_point != 0 {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "symmetric quantization requires a zero point of zero",
+            ));
+        }
+        validate_quantized_dtype(quantized_dtype)?;
+        let (minimum, maximum) = match quantized_dtype {
+            DType::Int8 => (-128i64, 127i64),
+            DType::UInt8 => (0i64, 255i64),
+            _ => unreachable!("validate_quantized_dtype already checked the dtype"),
+        };
+        if zero_point < minimum || zero_point > maximum {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "quantized zero point is outside the storage dtype range",
+            ));
+        }
+        Ok(Self {
+            scheme,
+            scales: vec![scale],
+            zero_points: vec![zero_point],
+            quantized_dtype,
+            dequantized_dtype,
+            axis: None,
+        })
+    }
+}
+
+fn validate_quantized_dtype(dtype: DType) -> Result<()> {
+    if matches!(dtype, DType::Int8 | DType::UInt8) {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorKind::UnsupportedDtype,
+            "Phase 7 quantization currently supports int8 and uint8 storage",
+        ))
+    }
+}
+
+/// Complex dtype contracts for explicit Phase 7 storage support.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ComplexDType {
+    /// Two 32-bit floating-point components.
+    Complex64,
+    /// Two 64-bit floating-point components.
+    Complex128,
+}
+
+impl ComplexDType {
+    #[must_use]
+    /// Returns the number of bytes used by one complex value.
+    pub const fn element_size(self) -> usize {
+        match self {
+            Self::Complex64 => 8,
+            Self::Complex128 => 16,
+        }
+    }
+}
+
+/// Explicit float8 storage formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Float8Format {
+    /// 1 sign, 4 exponent, and 3 mantissa bits.
+    E4M3,
+    /// 1 sign, 5 exponent, and 2 mantissa bits.
+    E5M2,
+}
+
+/// Mixed-precision autocast policy state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AutocastState {
+    /// Whether autocast is enabled.
+    pub enabled: bool,
+    /// Lower precision target used for eligible operations.
+    pub dtype: Option<DType>,
+}
+
+/// Loss-scaling state for mixed-precision training.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LossScaleState {
+    /// Current scale.
+    pub scale: f64,
+    /// Whether overflow was detected in the latest step.
+    pub overflow: bool,
+    /// Scale growth factor.
+    pub growth_factor: f64,
+    /// Scale backoff factor.
+    pub backoff_factor: f64,
+}
+
+impl Default for LossScaleState {
+    fn default() -> Self {
+        Self {
+            scale: 65536.0,
+            overflow: false,
+            growth_factor: 2.0,
+            backoff_factor: 0.5,
+        }
+    }
+}
+
+impl LossScaleState {
+    /// Updates scale state after a training step.
+    pub fn update(&mut self, overflow: bool) {
+        self.overflow = overflow;
+        if overflow {
+            self.scale = (self.scale * self.backoff_factor).max(1.0);
+        } else {
+            self.scale = (self.scale * self.growth_factor).min(f64::MAX);
+        }
+    }
 }
 
 /// Tensor compute devices.
@@ -340,6 +523,35 @@ impl DType {
                 | Self::Int64
                 | Self::UInt64
         )
+    }
+
+    /// Returns the result dtype for dense binary promotion.
+    #[must_use]
+    pub fn promote(left: Self, right: Self) -> Option<Self> {
+        if left == right {
+            return Some(left);
+        }
+        if matches!(left, Self::Float64) || matches!(right, Self::Float64) {
+            return Some(Self::Float64);
+        }
+        if matches!(left, Self::Float32) || matches!(right, Self::Float32) {
+            return Some(Self::Float32);
+        }
+        if matches!(left, Self::Float16) && matches!(right, Self::BFloat16)
+            || matches!(left, Self::BFloat16) && matches!(right, Self::Float16)
+        {
+            return Some(Self::Float32);
+        }
+        if left.is_float() && right.is_float() {
+            return Some(Self::Float16);
+        }
+        if left.is_float() {
+            return Some(left);
+        }
+        if right.is_float() {
+            return Some(right);
+        }
+        Some(Self::Int64)
     }
 }
 
@@ -622,5 +834,36 @@ mod tests {
         assert!(Device::Mps(1).is_accelerator());
         assert!(BackendCapabilities::cpu().gemm);
         assert!(!BackendCapabilities::unavailable().gemm);
+    }
+
+    #[test]
+    fn phase7_metadata_and_promotion_are_validated() {
+        let metadata = QuantizedMetadata::per_tensor(
+            QuantizationScheme::PerTensorAffine,
+            0.5,
+            128,
+            DType::UInt8,
+            DType::Float32,
+        )
+        .unwrap();
+        assert_eq!(metadata.scales, vec![0.5]);
+        assert_eq!(metadata.zero_points, vec![128]);
+        assert_eq!(
+            DType::promote(DType::Float32, DType::Float64),
+            Some(DType::Float64)
+        );
+        assert!(QuantizedMetadata::per_tensor(
+            QuantizationScheme::PerTensorAffine,
+            0.0,
+            0,
+            DType::Int8,
+            DType::Float32,
+        )
+        .is_err());
+
+        let mut loss_scale = LossScaleState::default();
+        loss_scale.update(true);
+        assert!(loss_scale.overflow);
+        assert_eq!(loss_scale.scale, 32768.0);
     }
 }

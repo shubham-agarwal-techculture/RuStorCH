@@ -44,3 +44,31 @@ backends:
     runtime: unavailable
     kernels: none
     hardware: none
+dtypes_phase7:
+  sparse:
+    status: experimental
+    formats:
+      coo: experimental
+      csr: unsupported
+      csc: unsupported
+  quantization:
+    status: experimental
+    schemes:
+      per_tensor_affine: experimental
+      per_tensor_symmetric: experimental
+      per_channel_affine: unsupported
+      per_channel_symmetric: unsupported
+    storage: int8,uint8
+    fake_quantize: experimental
+  complex:
+    status: unsupported
+    complex64: unsupported
+    complex128: unsupported
+  float8:
+    status: unsupported
+    e4m3: unsupported
+    e5m2: unsupported
+  mixed_precision:
+    status: experimental
+    autocast_contract: experimental
+    loss_scaling_contract: experimental
