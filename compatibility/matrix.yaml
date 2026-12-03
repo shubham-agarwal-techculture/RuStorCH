@@ -22,7 +22,21 @@ api:
   serialize:
     status: unsupported
   compile:
-    status: unsupported
+    status: experimental
+    operations:
+      graph_ir: experimental
+      trace_linear: experimental
+      cpu_runtime: experimental
+      graph_serialization: experimental
+      dead_code_elimination: experimental
+      onnx_json_descriptor: experimental
+      onnx_protobuf: experimental
+      c_abi: experimental
+      cpp_header: experimental
+      cuda_software_lowering: experimental
+      mps_software_lowering: experimental
+      cuda_native_lowering: unsupported
+      mps_native_lowering: unsupported
   distributed:
     status: unsupported
 backends:
@@ -35,15 +49,15 @@ backends:
       strided_fallback: experimental
       pooling: experimental
   cuda:
-    status: unsupported
-    runtime: unavailable
-    kernels: none
-    hardware: none
+    status: experimental
+    runtime: software_reference
+    kernels: add,sub,mul,div,matmul,neg,relu
+    hardware: native unavailable
   mps:
-    status: unsupported
-    runtime: unavailable
-    kernels: none
-    hardware: none
+    status: experimental
+    runtime: software_reference
+    kernels: add,sub,mul,div,matmul,neg,relu
+    hardware: native unavailable
 dtypes_phase7:
   sparse:
     status: experimental

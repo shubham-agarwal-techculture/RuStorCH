@@ -63,3 +63,8 @@ status rather than claiming a passing result.
 
 Phase 6 must not begin until the Phase 5 milestone and sign-off gate is
 resolved. Phase 7 begins only after the Phase 6 sign-off gate is resolved.
+
+Phase 8 provides an experimental CPU Graph IR, trace, replay, serialization,
+ONNX protobuf export, C ABI, C++ RAII header, and software-reference CUDA/MPS
+lowering. Native accelerator runtimes remain unavailable until SDK/runtime
+integration is implemented.
