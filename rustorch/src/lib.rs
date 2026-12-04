@@ -15,7 +15,7 @@ pub use rustorch_nn::{
 pub use rustorch_optim::{Adam, AdamW, Optimizer, StepLR, SGD};
 
 pub use rustorch_core::{DType, Device, Layout, Scalar, Shape, Strides, TensorOptions};
-pub use rustorch_tensor::{CPUGenerator, CooTensor, QuantizedTensor, Tensor};
+pub use rustorch_tensor::{CPUGenerator, CooTensor, CscTensor, CsrTensor, QuantizedTensor, Tensor};
 
 #[cfg(feature = "compile")]
 pub use rustorch_compile as compile;

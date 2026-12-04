@@ -693,6 +693,12 @@ Complete:
 
 ### G1. CSR/CSC
 
+Implemented subset: validated CSR/CSC storage (sorted minor indices), COO
+conversion with duplicate coalescing, dense conversion, and sparse-by-dense
+matrix multiplication. Direct compressed constructors accept repeated sorted
+indices; COO conversions coalesce duplicates. Sparse autograd, sparse/dense
+arithmetic, reductions, transpose, and serialization remain unimplemented.
+
 Implement:
 
 - pointer/index validation;

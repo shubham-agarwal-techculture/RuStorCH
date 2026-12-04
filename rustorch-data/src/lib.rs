@@ -3,7 +3,7 @@
 #![allow(clippy::pedantic)]
 
 use rustorch_core::{Error, ErrorKind, Result, Status};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, TrySendError},
@@ -302,6 +302,73 @@ impl Default for DataLoaderOptions {
 }
 
 type PrefetchWorker<T> = (Receiver<Result<Vec<T>>>, JoinHandle<()>);
+type MapWorkerPool<T> = (Receiver<(usize, Result<Vec<T>>)>, Vec<JoinHandle<()>>);
+const MAX_DATA_LOADER_WORKERS: usize = 64;
+
+fn read_map_batch<T>(
+    dataset: &dyn Dataset<Item = T>,
+    indices: &[usize],
+    batch_size: usize,
+    drop_last: bool,
+    batch_id: usize,
+) -> Option<Result<Vec<T>>>
+where
+    T: Clone + Send,
+{
+    let start = match batch_id.checked_mul(batch_size) {
+        Some(start) => start,
+        None => {
+            return Some(Err(Error::new(
+                ErrorKind::InvalidShape,
+                "data loader batch offset overflow",
+            )));
+        }
+    };
+    if start >= indices.len() {
+        return None;
+    }
+    let remaining = indices.len() - start;
+    if drop_last && remaining < batch_size {
+        return None;
+    }
+    let end = start + remaining.min(batch_size);
+    let mut batch = Vec::with_capacity(end - start);
+    for &dataset_index in &indices[start..end] {
+        if dataset_index >= dataset.len() {
+            return Some(Err(Error::new(
+                ErrorKind::InvalidIndex,
+                "sampler returned an invalid dataset index",
+            )));
+        }
+        match dataset.get(dataset_index) {
+            Ok(item) => batch.push(item),
+            Err(error) => return Some(Err(error)),
+        }
+    }
+    Some(Ok(batch))
+}
+
+fn send_ordered_prefetch<T>(
+    sender: &mpsc::SyncSender<(usize, Result<Vec<T>>)>,
+    batch_id: usize,
+    batch: Result<Vec<T>>,
+    cancelled: &AtomicBool,
+) -> bool {
+    let mut pending = (batch_id, batch);
+    loop {
+        if cancelled.load(Ordering::Acquire) {
+            return false;
+        }
+        match sender.try_send(pending) {
+            Ok(()) => return true,
+            Err(TrySendError::Full(batch)) => {
+                pending = batch;
+                thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(TrySendError::Disconnected(_)) => return false,
+        }
+    }
+}
 
 fn spawn_prefetch_worker<T, I>(
     batches: I,
@@ -359,7 +426,8 @@ where
 
 /// A bounded deterministic batch loader.
 ///
-/// With `prefetch > 0`, one background worker loads batches into a bounded queue.
+/// With `prefetch > 0` or configured workers, background workers load batches
+/// into a bounded queue while preserving sampler order.
 pub struct DataLoader<T>
 where
     T: Clone + Send + Sync + 'static,
@@ -370,7 +438,12 @@ where
     index: usize,
     epoch_indices: Vec<usize>,
     queue: VecDeque<Result<Vec<T>>>,
-    worker: Option<PrefetchWorker<T>>,
+    workers: usize,
+    next_batch_id: usize,
+    consumed_batch: Arc<std::sync::atomic::AtomicUsize>,
+    total_batches: usize,
+    pending_batches: BTreeMap<usize, Result<Vec<T>>>,
+    worker: Option<MapWorkerPool<T>>,
     initialized: bool,
     finished: bool,
     cancelled: Arc<AtomicBool>,
@@ -405,11 +478,37 @@ where
             index: 0,
             epoch_indices: Vec::new(),
             queue: VecDeque::new(),
+            workers: 0,
+            next_batch_id: 0,
+            consumed_batch: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            total_batches: 0,
+            pending_batches: BTreeMap::new(),
             worker: None,
             initialized: false,
             finished: false,
             cancelled: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Configures the number of map-style loading workers.
+    ///
+    /// This must be called before the first batch. Zero uses the synchronous
+    /// path unless `prefetch` is enabled, in which case one worker is used.
+    pub fn with_num_workers(mut self, workers: usize) -> Result<Self> {
+        if workers > MAX_DATA_LOADER_WORKERS {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                format!("data loader supports at most {MAX_DATA_LOADER_WORKERS} workers"),
+            ));
+        }
+        if self.initialized {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "worker count must be configured before the first batch",
+            ));
+        }
+        self.workers = workers;
+        Ok(self)
     }
 
     /// Starts or restarts an epoch.
@@ -418,52 +517,82 @@ where
         self.epoch_indices = self.sampler.indices()?;
         self.index = 0;
         self.queue.clear();
+        self.pending_batches.clear();
+        self.next_batch_id = 0;
+        self.consumed_batch.store(0, Ordering::Release);
+        let batches_per_epoch = if self.options.drop_last {
+            self.epoch_indices.len() / self.options.batch_size
+        } else {
+            self.epoch_indices.len() / self.options.batch_size
+                + usize::from(self.epoch_indices.len() % self.options.batch_size != 0)
+        };
+        self.total_batches = batches_per_epoch;
         self.finished = false;
         self.initialized = true;
         self.cancelled.store(false, Ordering::Release);
-        if self.options.prefetch > 0 {
-            let dataset = Arc::clone(&self.dataset);
-            let indices = self.epoch_indices.clone();
-            let batch_size = self.options.batch_size;
-            let drop_last = self.options.drop_last;
-            let cancelled = Arc::clone(&self.cancelled);
-            let batch_cancelled = Arc::clone(&cancelled);
-            let mut index = 0usize;
-            let batches = std::iter::from_fn(move || {
-                if batch_cancelled.load(Ordering::Acquire) || index >= indices.len() {
-                    return None;
-                }
-                let remaining = indices.len() - index;
-                if drop_last && remaining < batch_size {
-                    index = indices.len();
-                    return None;
-                }
-                let start = index;
-                let end = start + remaining.min(batch_size);
-                index = end;
-                let mut batch = Vec::with_capacity(end - start);
-                for &dataset_index in &indices[start..end] {
-                    if batch_cancelled.load(Ordering::Acquire) {
-                        return None;
+        if self.workers > 0 || self.options.prefetch > 0 {
+            let worker_count = self.workers.max(1);
+            let capacity = self.options.prefetch.max(1);
+            let (sender, receiver) = mpsc::sync_channel(capacity);
+            let shared_indices = Arc::new(self.epoch_indices.clone());
+            let mut handles = Vec::with_capacity(worker_count);
+            let reorder_window = capacity.max(worker_count);
+            for worker_id in 0..worker_count {
+                let dataset = Arc::clone(&self.dataset);
+                let indices = Arc::clone(&shared_indices);
+                let cancelled = Arc::clone(&self.cancelled);
+                let consumed_batch = Arc::clone(&self.consumed_batch);
+                let worker_sender = sender.clone();
+                let batch_size = self.options.batch_size;
+                let drop_last = self.options.drop_last;
+                let total_batches = self.total_batches;
+                let worker = thread::Builder::new()
+                    .name(format!("rustorch-data-worker-{worker_id}"))
+                    .spawn(move || {
+                        for batch_id in (worker_id..total_batches).step_by(worker_count) {
+                            while batch_id
+                                >= consumed_batch
+                                    .load(Ordering::Acquire)
+                                    .saturating_add(reorder_window)
+                                && !cancelled.load(Ordering::Acquire)
+                            {
+                                thread::sleep(std::time::Duration::from_millis(1));
+                            }
+                            if cancelled.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let Some(batch) = read_map_batch(
+                                dataset.as_ref(),
+                                &indices,
+                                batch_size,
+                                drop_last,
+                                batch_id,
+                            ) else {
+                                continue;
+                            };
+                            if !send_ordered_prefetch(&worker_sender, batch_id, batch, &cancelled) {
+                                break;
+                            }
+                        }
+                    });
+                match worker {
+                    Ok(handle) => handles.push(handle),
+                    Err(error) => {
+                        self.cancelled.store(true, Ordering::Release);
+                        drop(sender);
+                        drop(receiver);
+                        for handle in handles {
+                            let _ = handle.join();
+                        }
+                        return Err(Error::new(
+                            ErrorKind::InternalInvariant,
+                            format!("failed to start data loader worker: {error}"),
+                        ));
                     }
-                    if dataset_index >= dataset.len() {
-                        return Some(Err(Error::new(
-                            ErrorKind::InvalidIndex,
-                            "sampler returned an invalid dataset index",
-                        )));
-                    }
-                    match dataset.get(dataset_index) {
-                        Ok(item) => batch.push(item),
-                        Err(error) => return Some(Err(error)),
-                    }
                 }
-                Some(Ok(batch))
-            });
-            self.worker = Some(spawn_prefetch_worker(
-                batches,
-                self.options.prefetch,
-                cancelled,
-            )?);
+            }
+            drop(sender);
+            self.worker = Some((receiver, handles));
         }
         Ok(())
     }
@@ -493,20 +622,59 @@ where
             return Ok(None);
         }
         if self.worker.is_some() {
-            let received = self.worker.as_ref().expect("worker checked").0.recv();
-            return match received {
-                Ok(Ok(batch)) => Ok(Some(batch)),
-                Ok(Err(error)) => {
+            loop {
+                if let Some(batch) = self.pending_batches.remove(&self.next_batch_id) {
+                    self.next_batch_id += 1;
+                    self.consumed_batch
+                        .store(self.next_batch_id, Ordering::Release);
+                    return match batch {
+                        Ok(batch) => Ok(Some(batch)),
+                        Err(error) => {
+                            self.finished = true;
+                            self.stop_worker(true)?;
+                            Err(error)
+                        }
+                    };
+                }
+                if self.next_batch_id >= self.total_batches {
                     self.finished = true;
                     self.stop_worker(false)?;
-                    Err(error)
+                    return Ok(None);
                 }
-                Err(_) => {
-                    self.finished = true;
-                    self.stop_worker(false)?;
-                    Ok(None)
+                let received = self.worker.as_ref().expect("worker checked").0.recv();
+                match received {
+                    Ok((batch_id, batch)) if batch_id < self.total_batches => {
+                        if self.pending_batches.insert(batch_id, batch).is_some() {
+                            self.finished = true;
+                            self.stop_worker(true)?;
+                            return Err(Error::new(
+                                ErrorKind::InternalInvariant,
+                                "data loader worker returned a duplicate batch",
+                            ));
+                        }
+                    }
+                    Ok(_) => {
+                        self.finished = true;
+                        self.stop_worker(true)?;
+                        return Err(Error::new(
+                            ErrorKind::InternalInvariant,
+                            "data loader worker returned an invalid batch id",
+                        ));
+                    }
+                    Err(_) => {
+                        self.finished = true;
+                        self.stop_worker(false)?;
+                        return if self.pending_batches.is_empty() {
+                            Ok(None)
+                        } else {
+                            Err(Error::new(
+                                ErrorKind::InternalInvariant,
+                                "data loader worker exited before completing the epoch",
+                            ))
+                        };
+                    }
                 }
-            };
+            }
         }
         let capacity = self.options.prefetch.max(1);
         while self.queue.len() < capacity && !self.finished {
@@ -554,14 +722,18 @@ where
         if cancel {
             self.cancelled.store(true, Ordering::Release);
         }
-        if let Some((receiver, worker)) = self.worker.take() {
+        if let Some((receiver, workers)) = self.worker.take() {
             drop(receiver);
-            worker.join().map_err(|_| {
-                Error::new(
+            let mut panicked = false;
+            for worker in workers {
+                panicked |= worker.join().is_err();
+            }
+            if panicked {
+                return Err(Error::new(
                     ErrorKind::InternalInvariant,
-                    "data prefetch worker panicked",
-                )
-            })?;
+                    "data loader worker panicked",
+                ));
+            }
         }
         Ok(())
     }
@@ -871,6 +1043,49 @@ mod tests {
         assert_eq!(loader.next_batch().unwrap(), Some(vec![3]));
         assert_eq!(loader.next_batch().unwrap(), Some(vec![4]));
         assert_eq!(loader.next_batch().unwrap(), None);
+    }
+
+    #[test]
+    fn map_loader_uses_multiple_workers_without_reordering_batches() {
+        struct ParallelDataset(Arc<std::sync::Mutex<std::collections::HashSet<thread::ThreadId>>>);
+
+        impl Dataset for ParallelDataset {
+            type Item = usize;
+
+            fn len(&self) -> usize {
+                12
+            }
+
+            fn get(&self, index: usize) -> Result<Self::Item> {
+                self.0.lock().unwrap().insert(thread::current().id());
+                if index == 0 {
+                    thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Ok(index)
+            }
+        }
+
+        let worker_threads = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let dataset: Arc<dyn Dataset<Item = usize>> =
+            Arc::new(ParallelDataset(Arc::clone(&worker_threads)));
+        let mut loader = DataLoader::new(
+            dataset,
+            Box::new(SequentialSampler::new(12)),
+            DataLoaderOptions {
+                batch_size: 1,
+                drop_last: false,
+                prefetch: 2,
+            },
+        )
+        .unwrap()
+        .with_num_workers(3)
+        .unwrap();
+
+        for expected in 0..12 {
+            assert_eq!(loader.next_batch().unwrap(), Some(vec![expected]));
+        }
+        assert_eq!(loader.next_batch().unwrap(), None);
+        assert_eq!(worker_threads.lock().unwrap().len(), 3);
     }
 
     struct StreamDataset(Vec<i32>);

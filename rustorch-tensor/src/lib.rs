@@ -12,6 +12,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 static NEXT_GRAD_ID: AtomicU64 = AtomicU64::new(1);
+const MAX_SPARSE_ENTRIES: usize = 1_000_000;
+const MAX_SPARSE_MAJOR_SIZE: usize = 1_000_000;
 thread_local! {
     static GRAD_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
@@ -647,7 +649,7 @@ impl CooTensor {
                 "COO index and value lengths must match",
             ));
         }
-        if values.len() > 1_000_000 {
+        if values.len() > MAX_SPARSE_ENTRIES {
             return Err(Error::new(
                 ErrorKind::Allocation,
                 "COO tensor exceeds the Phase 7 entry-count limit",
@@ -798,7 +800,8 @@ impl CooTensor {
         }
         let rows = self.shape.dims()[0];
         let columns = rhs.shape.dims()[1];
-        let mut values = vec![0.0; rows * columns];
+        let output_shape = Shape::new(vec![rows, columns])?;
+        let mut values = vec![0.0; output_shape.numel()];
         for (index, (&row, &column)) in self.indices[0].iter().zip(&self.indices[1]).enumerate() {
             let left = self.values.scalar_f64(index).unwrap_or(0.0);
             for rhs_column in 0..columns {
@@ -806,7 +809,7 @@ impl CooTensor {
             }
         }
         let storage = storage_from_f64_vec(self.dtype(), &mut values)?;
-        Tensor::from_storage(storage, Shape::new(vec![rows, columns])?)
+        Tensor::from_storage(storage, output_shape)
     }
 
     /// Sums all sparse values.
@@ -816,6 +819,366 @@ impl CooTensor {
             .filter_map(|index| self.values.scalar_f64(index))
             .sum()
     }
+
+    /// Converts the COO tensor to compressed sparse row storage.
+    pub fn to_csr(&self) -> Result<CsrTensor> {
+        CsrTensor::from_coo(self)
+    }
+
+    /// Converts the COO tensor to compressed sparse column storage.
+    pub fn to_csc(&self) -> Result<CscTensor> {
+        CscTensor::from_coo(self)
+    }
+}
+
+/// A rank-2 CPU sparse tensor in compressed sparse row (CSR) format.
+#[derive(Debug, Clone)]
+pub struct CsrTensor {
+    shape: Shape,
+    row_pointers: Vec<usize>,
+    column_indices: Vec<usize>,
+    values: Storage,
+}
+
+impl CsrTensor {
+    /// Creates validated CSR storage.
+    pub fn new(
+        shape: impl Into<ShapeLike>,
+        row_pointers: Vec<usize>,
+        column_indices: Vec<usize>,
+        values: Vec<f64>,
+        dtype: DType,
+    ) -> Result<Self> {
+        let shape = shape.into().resolve_from_shape()?;
+        if shape.rank() != 2 {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "CSR requires a rank-2 shape and one row pointer per row plus one",
+            ));
+        }
+        let pointer_len = compressed_pointer_len(shape.dims()[0], "CSR")?;
+        if row_pointers.len() != pointer_len {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "CSR requires a rank-2 shape and one row pointer per row plus one",
+            ));
+        }
+        validate_compressed_storage(
+            &row_pointers,
+            &column_indices,
+            values.len(),
+            shape.dims()[0],
+            shape.dims()[1],
+            "CSR",
+        )?;
+        let storage = storage_from_f64_vec(dtype, &mut values.clone())?;
+        Ok(Self {
+            shape,
+            row_pointers,
+            column_indices,
+            values: storage,
+        })
+    }
+
+    /// Converts a COO tensor, coalescing duplicates and sorting column indices.
+    pub fn from_coo(coo: &CooTensor) -> Result<Self> {
+        let mut coalesced = coo.clone();
+        coalesced.coalesce()?;
+        let rows = coalesced.shape.dims()[0];
+        let mut row_pointers = vec![0usize; compressed_pointer_len(rows, "CSR")?];
+        for &row in coalesced.rows() {
+            row_pointers[row + 1] += 1;
+        }
+        for row in 0..rows {
+            row_pointers[row + 1] += row_pointers[row];
+        }
+        let shape = coalesced.shape.clone();
+        let column_indices = coalesced.columns().to_vec();
+        let values = coalesced.values.clone();
+        Ok(Self {
+            shape,
+            row_pointers,
+            column_indices,
+            values,
+        })
+    }
+
+    /// Returns the logical tensor shape.
+    #[must_use]
+    pub fn shape(&self) -> &Shape {
+        &self.shape
+    }
+
+    /// Returns row pointers.
+    #[must_use]
+    pub fn row_pointers(&self) -> &[usize] {
+        &self.row_pointers
+    }
+
+    /// Returns column indices.
+    #[must_use]
+    pub fn column_indices(&self) -> &[usize] {
+        &self.column_indices
+    }
+
+    /// Returns the number of stored entries.
+    #[must_use]
+    pub fn nnz(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Returns the values dtype.
+    #[must_use]
+    pub fn dtype(&self) -> DType {
+        self.values.dtype()
+    }
+
+    /// Converts the CSR tensor to COO.
+    pub fn to_coo(&self) -> Result<CooTensor> {
+        let mut rows = Vec::with_capacity(self.nnz());
+        let mut values = Vec::with_capacity(self.nnz());
+        for row in 0..self.shape.dims()[0] {
+            for index in self.row_pointers[row]..self.row_pointers[row + 1] {
+                rows.push(row);
+                values.push(self.values.scalar_f64(index).ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::InternalInvariant,
+                        "CSR value storage is inconsistent",
+                    )
+                })?);
+            }
+        }
+        CooTensor::new(
+            self.shape.clone(),
+            &[rows, self.column_indices.clone()],
+            &values,
+            self.dtype(),
+        )
+    }
+
+    /// Converts the CSR tensor to dense storage.
+    pub fn to_dense(&self) -> Result<Tensor> {
+        self.to_coo()?.to_dense()
+    }
+
+    /// Multiplies the CSR tensor by a dense rank-2 tensor.
+    pub fn matmul(&self, rhs: &Tensor) -> Result<Tensor> {
+        self.to_coo()?.matmul(rhs)
+    }
+}
+
+/// A rank-2 CPU sparse tensor in compressed sparse column (CSC) format.
+#[derive(Debug, Clone)]
+pub struct CscTensor {
+    shape: Shape,
+    column_pointers: Vec<usize>,
+    row_indices: Vec<usize>,
+    values: Storage,
+}
+
+impl CscTensor {
+    /// Creates validated CSC storage.
+    pub fn new(
+        shape: impl Into<ShapeLike>,
+        column_pointers: Vec<usize>,
+        row_indices: Vec<usize>,
+        values: Vec<f64>,
+        dtype: DType,
+    ) -> Result<Self> {
+        let shape = shape.into().resolve_from_shape()?;
+        if shape.rank() != 2 {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "CSC requires a rank-2 shape and one column pointer per column plus one",
+            ));
+        }
+        let pointer_len = compressed_pointer_len(shape.dims()[1], "CSC")?;
+        if column_pointers.len() != pointer_len {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "CSC requires a rank-2 shape and one column pointer per column plus one",
+            ));
+        }
+        validate_compressed_storage(
+            &column_pointers,
+            &row_indices,
+            values.len(),
+            shape.dims()[1],
+            shape.dims()[0],
+            "CSC",
+        )?;
+        let storage = storage_from_f64_vec(dtype, &mut values.clone())?;
+        Ok(Self {
+            shape,
+            column_pointers,
+            row_indices,
+            values: storage,
+        })
+    }
+
+    /// Converts a COO tensor, coalescing duplicates and sorting row indices.
+    pub fn from_coo(coo: &CooTensor) -> Result<Self> {
+        let mut coalesced = coo.clone();
+        coalesced.coalesce()?;
+        let columns = coalesced.shape.dims()[1];
+        let pointer_len = compressed_pointer_len(columns, "CSC")?;
+        let mut entries = (0..coalesced.nnz())
+            .map(|index| {
+                (
+                    coalesced.columns()[index],
+                    coalesced.rows()[index],
+                    coalesced.values.scalar_f64(index).ok_or_else(|| {
+                        Error::new(
+                            ErrorKind::InternalInvariant,
+                            "COO value storage is inconsistent",
+                        )
+                    }),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut resolved = Vec::with_capacity(entries.len());
+        for (column, row, value) in entries.drain(..) {
+            resolved.push((column, row, value?));
+        }
+        resolved.sort_by_key(|(column, row, _)| (*column, *row));
+        let mut column_pointers = vec![0usize; pointer_len];
+        let mut row_indices = Vec::with_capacity(resolved.len());
+        let mut values = Vec::with_capacity(resolved.len());
+        for (column, row, value) in resolved {
+            column_pointers[column + 1] += 1;
+            row_indices.push(row);
+            values.push(value);
+        }
+        for column in 0..columns {
+            column_pointers[column + 1] += column_pointers[column];
+        }
+        let storage = storage_from_f64_vec(coalesced.dtype(), &mut values)?;
+        Ok(Self {
+            shape: coalesced.shape,
+            column_pointers,
+            row_indices,
+            values: storage,
+        })
+    }
+
+    /// Returns the logical tensor shape.
+    #[must_use]
+    pub fn shape(&self) -> &Shape {
+        &self.shape
+    }
+
+    /// Returns column pointers.
+    #[must_use]
+    pub fn column_pointers(&self) -> &[usize] {
+        &self.column_pointers
+    }
+
+    /// Returns row indices.
+    #[must_use]
+    pub fn row_indices(&self) -> &[usize] {
+        &self.row_indices
+    }
+
+    /// Returns the number of stored entries.
+    #[must_use]
+    pub fn nnz(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Returns the values dtype.
+    #[must_use]
+    pub fn dtype(&self) -> DType {
+        self.values.dtype()
+    }
+
+    /// Converts the CSC tensor to COO.
+    pub fn to_coo(&self) -> Result<CooTensor> {
+        let mut rows = Vec::with_capacity(self.nnz());
+        let mut columns = Vec::with_capacity(self.nnz());
+        let mut values = Vec::with_capacity(self.nnz());
+        for column in 0..self.shape.dims()[1] {
+            for index in self.column_pointers[column]..self.column_pointers[column + 1] {
+                columns.push(column);
+                rows.push(self.row_indices[index]);
+                values.push(self.values.scalar_f64(index).ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::InternalInvariant,
+                        "CSC value storage is inconsistent",
+                    )
+                })?);
+            }
+        }
+        CooTensor::new(self.shape.clone(), &[rows, columns], &values, self.dtype())
+    }
+
+    /// Converts the CSC tensor to dense storage.
+    pub fn to_dense(&self) -> Result<Tensor> {
+        self.to_coo()?.to_dense()
+    }
+
+    /// Multiplies the CSC tensor by a dense rank-2 tensor.
+    pub fn matmul(&self, rhs: &Tensor) -> Result<Tensor> {
+        self.to_coo()?.matmul(rhs)
+    }
+}
+
+fn validate_compressed_storage(
+    pointers: &[usize],
+    indices: &[usize],
+    values_len: usize,
+    major_size: usize,
+    minor_size: usize,
+    format: &str,
+) -> Result<()> {
+    if pointers.len() != compressed_pointer_len(major_size, format)?
+        || pointers.first() != Some(&0)
+        || pointers.last() != Some(&values_len)
+        || indices.len() != values_len
+        || values_len > MAX_SPARSE_ENTRIES
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidShape,
+            format!("{format} pointer and value lengths are inconsistent"),
+        ));
+    }
+    if pointers.windows(2).any(|window| window[0] > window[1]) {
+        return Err(Error::new(
+            ErrorKind::InvalidShape,
+            format!("{format} pointers must be nondecreasing"),
+        ));
+    }
+    if pointers.windows(2).any(|window| {
+        indices[window[0]..window[1]]
+            .windows(2)
+            .any(|pair| pair[0] > pair[1])
+    }) {
+        return Err(Error::new(
+            ErrorKind::InvalidShape,
+            format!("{format} minor indices must be sorted within each segment"),
+        ));
+    }
+    if indices.iter().any(|index| *index >= minor_size) {
+        return Err(Error::new(
+            ErrorKind::InvalidIndex,
+            format!("{format} minor index is outside tensor shape"),
+        ));
+    }
+    Ok(())
+}
+
+fn compressed_pointer_len(major_size: usize, format: &str) -> Result<usize> {
+    if major_size > MAX_SPARSE_MAJOR_SIZE {
+        return Err(Error::new(
+            ErrorKind::Allocation,
+            format!("{format} major dimension exceeds the configured limit"),
+        ));
+    }
+    major_size.checked_add(1).ok_or_else(|| {
+        Error::new(
+            ErrorKind::InvalidShape,
+            format!("{format} pointer length overflow"),
+        )
+    })
 }
 
 /// CPU quantized tensor storage plus scale/zero-point metadata.
@@ -2404,22 +2767,16 @@ impl Tensor {
     /// Computes gradients with explicit graph-retention and higher-order options.
     ///
     /// The current engine always retains its immutable graph, so `retain_graph`
-    /// is accepted for API compatibility and repeated backward calls work. It
-    /// does not yet construct differentiable backward graphs: `create_graph`
-    /// returns [`ErrorKind::UnsupportedOperator`] rather than silently
-    /// detaching the requested higher-order gradient.
+    /// is accepted for API compatibility and repeated backward calls work.
+    /// `create_graph` records differentiable gradients for the supported
+    /// elementwise and matrix-multiplication rules; unsupported backward rules
+    /// return [`ErrorKind::UnsupportedOperator`].
     pub fn backward_with_options(
         &self,
         upstream: &Tensor,
         _retain_graph: bool,
         create_graph: bool,
     ) -> Result<()> {
-        if create_graph {
-            return Err(Error::new(
-                ErrorKind::UnsupportedOperator,
-                "create_graph is unsupported until backward rules preserve autograd history",
-            ));
-        }
         if self.dtype() != upstream.dtype() {
             return Err(Error::new(
                 ErrorKind::DtypeMismatch,
@@ -2454,6 +2811,16 @@ impl Tensor {
         }
 
         collect(self, &mut nodes, &mut visited);
+        if create_graph {
+            for node in &nodes {
+                validate_higher_order_node(node)?;
+            }
+        }
+        let _grad_mode = if create_graph {
+            enable_grad()
+        } else {
+            no_grad()
+        };
         for node in nodes.into_iter().rev() {
             for (input, saved_version) in node.inputs.iter().zip(&node.saved_versions) {
                 if saved_version
@@ -2468,7 +2835,11 @@ impl Tensor {
             let upstream = grad_map.get(&node.id).cloned().ok_or_else(|| {
                 Error::new(ErrorKind::InternalInvariant, "missing graph gradient")
             })?;
-            apply_backward(&node, &upstream, &mut grad_map)?;
+            if create_graph {
+                apply_backward_higher_order(&node, &upstream, &mut grad_map)?;
+            } else {
+                apply_backward(&node, &upstream, &mut grad_map)?;
+            }
         }
         Ok(())
     }
@@ -3439,6 +3810,115 @@ fn propagate_grad(
     Ok(())
 }
 
+fn validate_higher_order_node(node: &GradNode) -> Result<()> {
+    let supported = matches!(
+        &node.op,
+        GradOp::Add
+            | GradOp::Sub
+            | GradOp::Mul
+            | GradOp::Div
+            | GradOp::Neg
+            | GradOp::Pow(_)
+            | GradOp::Exp
+            | GradOp::Log
+            | GradOp::Tanh
+            | GradOp::Sin
+            | GradOp::Cos
+            | GradOp::Sqrt
+            | GradOp::Rsqrt
+            | GradOp::ScalarAdd(_)
+            | GradOp::ScalarMul(_)
+            | GradOp::Sum
+            | GradOp::SumDim { .. }
+            | GradOp::MeanDim { .. }
+            | GradOp::Matmul
+            | GradOp::Bmm
+            | GradOp::Reshape
+            | GradOp::Transpose { .. }
+    );
+    if !supported {
+        return Err(Error::new(
+            ErrorKind::UnsupportedOperator,
+            format!("higher-order gradients for {:?} are unsupported", node.op),
+        ));
+    }
+    if matches!(&node.op, GradOp::Mul | GradOp::Div) && node.inputs[0].shape != node.inputs[1].shape
+    {
+        return Err(Error::new(
+            ErrorKind::UnsupportedOperator,
+            "higher-order gradients for broadcasted multiplication or division are unsupported",
+        ));
+    }
+    Ok(())
+}
+
+fn apply_backward_higher_order(
+    node: &GradNode,
+    upstream: &Tensor,
+    grad_map: &mut std::collections::HashMap<u64, Tensor>,
+) -> Result<()> {
+    match &node.op {
+        GradOp::Mul => {
+            let left = &node.inputs[0];
+            let right = &node.inputs[1];
+            propagate_grad(left, upstream.mul(right)?, grad_map)?;
+            propagate_grad(right, upstream.mul(left)?, grad_map)?;
+        }
+        GradOp::Div => {
+            let left = &node.inputs[0];
+            let right = &node.inputs[1];
+            propagate_grad(left, upstream.div(right)?, grad_map)?;
+            let right_squared = right.mul(right)?;
+            let right_gradient = upstream.mul(left)?.div(&right_squared)?.neg()?;
+            propagate_grad(right, right_gradient, grad_map)?;
+        }
+        GradOp::Pow(exponent) => {
+            let input = &node.inputs[0];
+            let exponent_value = scalar_to_f64(*exponent);
+            let derivative = input
+                .pow(exponent_value - 1.0)?
+                .mul_scalar(exponent_value)?;
+            propagate_grad(input, upstream.mul(&derivative)?, grad_map)?;
+        }
+        GradOp::Exp => {
+            let input = &node.inputs[0];
+            propagate_grad(input, upstream.mul(&input.exp()?)?, grad_map)?;
+        }
+        GradOp::Log => {
+            let input = &node.inputs[0];
+            propagate_grad(input, upstream.div(input)?, grad_map)?;
+        }
+        GradOp::Sin => {
+            let input = &node.inputs[0];
+            propagate_grad(input, upstream.mul(&input.cos()?)?, grad_map)?;
+        }
+        GradOp::Cos => {
+            let input = &node.inputs[0];
+            propagate_grad(input, upstream.mul(&input.sin()?)?.neg()?, grad_map)?;
+        }
+        GradOp::Tanh => {
+            let input = &node.inputs[0];
+            let output = input.tanh()?;
+            let squared = output.mul(&output)?;
+            let one = Tensor::ones(input.shape.dims(), TensorOptions::with_dtype(input.dtype()))?;
+            let derivative = one.sub(&squared)?;
+            propagate_grad(input, upstream.mul(&derivative)?, grad_map)?;
+        }
+        GradOp::Sqrt => {
+            let input = &node.inputs[0];
+            let denominator = input.sqrt()?.mul_scalar(2.0)?;
+            propagate_grad(input, upstream.div(&denominator)?, grad_map)?;
+        }
+        GradOp::Rsqrt => {
+            let input = &node.inputs[0];
+            let derivative = input.pow(-1.5)?.mul_scalar(-0.5)?;
+            propagate_grad(input, upstream.mul(&derivative)?, grad_map)?;
+        }
+        _ => apply_backward(node, upstream, grad_map)?,
+    }
+    Ok(())
+}
+
 fn apply_backward(
     node: &GradNode,
     upstream: &Tensor,
@@ -4196,6 +4676,60 @@ mod tests {
     }
 
     #[test]
+    fn csr_csc_round_trip_and_dense_matmul() {
+        let coo = CooTensor::new(
+            [3, 4],
+            &[vec![0, 0, 2, 1], vec![3, 1, 0, 2]],
+            &[4.0, 2.0, 5.0, 7.0],
+            DType::Float64,
+        )
+        .unwrap();
+        let expected_dense = vec![0.0, 2.0, 0.0, 4.0, 0.0, 0.0, 7.0, 0.0, 5.0, 0.0, 0.0, 0.0];
+        let csr = coo.to_csr().unwrap();
+        let csc = coo.to_csc().unwrap();
+
+        assert_eq!(csr.row_pointers(), &[0, 2, 3, 4]);
+        assert_eq!(csr.column_indices(), &[1, 3, 2, 0]);
+        assert_eq!(csr.to_dense().unwrap().as_f64_vec(), expected_dense);
+        assert_eq!(csc.column_pointers(), &[0, 1, 2, 3, 4]);
+        assert_eq!(csc.row_indices(), &[2, 0, 1, 0]);
+        assert_eq!(
+            csc.to_coo().unwrap().to_dense().unwrap().as_f64_vec(),
+            expected_dense
+        );
+
+        let rhs = Tensor::from_slice_f64(&[1.0, 2.0, 3.0, 4.0], [4, 1]).unwrap();
+        assert_eq!(
+            csr.matmul(&rhs).unwrap().as_f64_vec(),
+            vec![20.0, 21.0, 5.0]
+        );
+        assert_eq!(
+            csc.matmul(&rhs).unwrap().as_f64_vec(),
+            vec![20.0, 21.0, 5.0]
+        );
+    }
+
+    #[test]
+    fn compressed_sparse_rejects_malformed_and_oversized_pointers() {
+        assert!(
+            CsrTensor::new([2, 2], vec![0, 2, 1], vec![0], vec![1.0], DType::Float64,).is_err()
+        );
+        assert!(CsrTensor::new([usize::MAX, 2], vec![], vec![], vec![], DType::Float64,).is_err());
+        assert!(CsrTensor::new([1_000_001, 0], vec![], vec![], vec![], DType::Float64,).is_err());
+        assert!(
+            CscTensor::new([2, 2], vec![0, 1, 1], vec![2], vec![1.0], DType::Float64,).is_err()
+        );
+        assert!(CsrTensor::new(
+            [1, 2],
+            vec![0, 2],
+            vec![1, 0],
+            vec![1.0, 2.0],
+            DType::Float64,
+        )
+        .is_err());
+    }
+
+    #[test]
     fn quantized_tensor_round_trips_per_tensor() {
         let tensor = Tensor::from_slice_f32(&[-1.0, 0.0, 1.0], [3]).unwrap();
         let metadata = rustorch_core::QuantizedMetadata::per_tensor(
@@ -4381,7 +4915,7 @@ mod tests {
     }
 
     #[test]
-    fn repeated_backward_and_create_graph_status_are_explicit() {
+    fn repeated_backward_and_higher_order_graphs() {
         let x = Tensor::from_slice_f64(&[2.0], [1])
             .unwrap()
             .requires_grad_(true)
@@ -4392,7 +4926,27 @@ mod tests {
             .backward_with_options(&Tensor::scalar(1.0).unwrap(), false, false)
             .unwrap();
         assert_eq!(x.grad().unwrap().as_f64_vec(), vec![8.0]);
-        let error = output
+
+        let mut cubic_input = Tensor::scalar(3.0).unwrap().requires_grad_(true).unwrap();
+        let cubic = cubic_input.pow(3.0).unwrap();
+        let seed = Tensor::scalar(1.0).unwrap();
+        cubic.backward_with_options(&seed, false, true).unwrap();
+        let first = cubic_input.grad().unwrap();
+        assert!(first.requires_grad());
+        assert_eq!(first.as_f64_vec(), vec![27.0]);
+
+        cubic_input.zero_grad();
+        first.backward_with_options(&seed, false, true).unwrap();
+        let second = cubic_input.grad().unwrap();
+        assert!(second.requires_grad());
+        assert_eq!(second.as_f64_vec(), vec![18.0]);
+
+        cubic_input.zero_grad();
+        second.backward().unwrap();
+        assert_eq!(cubic_input.grad().unwrap().as_f64_vec(), vec![6.0]);
+
+        let nonsmooth = x.floor().unwrap().sum_tensor().unwrap();
+        let error = nonsmooth
             .backward_with_options(&Tensor::scalar(1.0).unwrap(), true, true)
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::UnsupportedOperator);
