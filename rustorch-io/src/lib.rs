@@ -5,7 +5,11 @@
 use rustorch_core::{DType, Error, ErrorKind, Result, Scalar, Shape, Status, TensorOptions};
 use rustorch_tensor::Tensor;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
+
+const MAX_IO_BYTES: usize = 512 * 1024 * 1024;
+const MAX_NPY_HEADER_BYTES: usize = 1_048_576;
 
 /// I/O subsystem status.
 #[must_use]
@@ -15,6 +19,37 @@ pub fn status() -> Status {
 
 fn io_error(error: impl ToString) -> Error {
     Error::new(ErrorKind::Io, error.to_string())
+}
+
+fn read_limited(path: impl AsRef<Path>) -> Result<Vec<u8>> {
+    let file = fs::File::open(path).map_err(io_error)?;
+    let mut input = Vec::new();
+    file.take(MAX_IO_BYTES as u64 + 1)
+        .read_to_end(&mut input)
+        .map_err(io_error)?;
+    if input.len() > MAX_IO_BYTES {
+        return Err(Error::new(
+            ErrorKind::Serialization,
+            "input exceeds I/O size limit",
+        ));
+    }
+    Ok(input)
+}
+
+fn validate_dimensions(dimensions: &[usize]) -> Result<()> {
+    let mut stride = 1usize;
+    for &dimension in dimensions.iter().rev() {
+        stride = stride
+            .checked_mul(dimension)
+            .filter(|value| *value <= 100_000_000)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Serialization,
+                    "NumPy dimensions exceed element limit",
+                )
+            })?;
+    }
+    Ok(())
 }
 
 fn dtype_npy(dtype: DType) -> Result<&'static str> {
@@ -47,57 +82,115 @@ fn dtype_from_npy(descriptor: &str) -> Result<DType> {
     }
 }
 
+fn header_field_value<'a>(header: &'a str, field: &str) -> Result<&'a str> {
+    let single = format!("'{field}'");
+    let double = format!("\"{field}\"");
+    let positions = [single.as_str(), double.as_str()]
+        .iter()
+        .flat_map(|marker| header.match_indices(marker).map(|(index, _)| index))
+        .collect::<Vec<_>>();
+    if positions.len() != 1 {
+        return Err(Error::new(
+            ErrorKind::Serialization,
+            "NumPy header field is missing or duplicated",
+        ));
+    }
+    let after_key = &header[positions[0] + field.len() + 2..];
+    let after_space = after_key.trim_start();
+    let value = after_space
+        .strip_prefix(':')
+        .ok_or_else(|| Error::new(ErrorKind::Serialization, "invalid NumPy header field"))?;
+    Ok(value.trim_start())
+}
+
+fn parse_fortran_order(header: &str) -> Result<bool> {
+    let value = header_field_value(header, "fortran_order")?;
+    if let Some(after_false) = value.strip_prefix("False") {
+        if after_false.chars().next().map_or(true, |character| {
+            character.is_whitespace() || character == ',' || character == '}'
+        }) {
+            return Ok(false);
+        }
+    }
+    if let Some(after_true) = value.strip_prefix("True") {
+        if after_true.chars().next().map_or(true, |character| {
+            character.is_whitespace() || character == ',' || character == '}'
+        }) {
+            return Ok(true);
+        }
+    }
+    Err(Error::new(
+        ErrorKind::Serialization,
+        "invalid NumPy fortran_order field",
+    ))
+}
+
 fn parse_shape(header: &str) -> Result<Vec<usize>> {
-    let shape_marker = header.find("('shape':").or_else(|| header.find("'shape':"));
-    let marker = shape_marker
-        .ok_or_else(|| Error::new(ErrorKind::Serialization, "NumPy header has no shape"))?;
-    let rest = &header[marker..];
-    let open = rest
-        .find('(')
+    let rest = header_field_value(header, "shape")?;
+    let tuple = rest
+        .strip_prefix('(')
         .ok_or_else(|| Error::new(ErrorKind::Serialization, "invalid NumPy shape"))?;
-    let close = rest[open..]
+    let close = tuple
         .find(')')
         .ok_or_else(|| Error::new(ErrorKind::Serialization, "invalid NumPy shape"))?;
-    let inside = &rest[open + 1..open + close];
+    let trailing = tuple[close + 1..].trim_start();
+    if !trailing.starts_with(',') && !trailing.starts_with('}') {
+        return Err(Error::new(ErrorKind::Serialization, "invalid NumPy shape"));
+    }
+    let inside = &tuple[..close];
     if inside.trim().is_empty() {
         return Ok(Vec::new());
     }
     let mut dimensions = Vec::new();
-    for value in inside.split(',') {
-        let value = value.trim().trim_end_matches(',');
-        if !value.is_empty() {
-            dimensions.push(
-                value
-                    .parse::<usize>()
-                    .map_err(|_| Error::new(ErrorKind::Serialization, "invalid NumPy dimension"))?,
-            );
+    let values = inside.split(',').collect::<Vec<_>>();
+    for (index, value) in values.iter().enumerate() {
+        let value = value.trim();
+        if value.is_empty() {
+            if index + 1 == values.len() && index > 0 {
+                continue;
+            }
+            return Err(Error::new(
+                ErrorKind::Serialization,
+                "invalid NumPy dimension",
+            ));
         }
-    }
-    if dimensions.is_empty() && inside.contains(',') {
-        return Ok(Vec::new());
+        dimensions.push(
+            value
+                .parse::<usize>()
+                .map_err(|_| Error::new(ErrorKind::Serialization, "invalid NumPy dimension"))?,
+        );
     }
     Ok(dimensions)
 }
 
 fn parse_npy_header(header: &str) -> Result<(DType, Vec<usize>)> {
-    let descriptor = if header.contains("'descr': '<f8'") || header.contains("\"descr\": \"<f8\"") {
-        "<f8"
-    } else if header.contains("'descr': '<f4'") || header.contains("\"descr\": \"<f4\"") {
-        "<f4"
-    } else if header.contains("'descr': '<i8'") || header.contains("\"descr\": \"<i8\"") {
-        "<i8"
-    } else if header.contains("'descr': '<i4'") || header.contains("\"descr\": \"<i4\"") {
-        "<i4"
-    } else if header.contains("'descr': '<u1'") || header.contains("\"descr\": \"<u1\"") {
-        "<u1"
-    } else if header.contains("'descr': '|b1'") || header.contains("\"descr\": \"|b1\"") {
-        "|b1"
-    } else {
+    let value = header_field_value(header, "descr")?;
+    let quote = value.chars().next().ok_or_else(|| {
+        Error::new(
+            ErrorKind::UnsupportedDtype,
+            "unsupported NumPy header descriptor",
+        )
+    })?;
+    if quote != '\'' && quote != '"' {
         return Err(Error::new(
             ErrorKind::UnsupportedDtype,
             "unsupported NumPy header descriptor",
         ));
-    };
+    }
+    let end = value[1..].find(quote).ok_or_else(|| {
+        Error::new(
+            ErrorKind::UnsupportedDtype,
+            "unsupported NumPy header descriptor",
+        )
+    })?;
+    let trailing = value[end + 2..].trim_start();
+    if !trailing.starts_with(',') && !trailing.starts_with('}') {
+        return Err(Error::new(
+            ErrorKind::UnsupportedDtype,
+            "invalid NumPy header descriptor",
+        ));
+    }
+    let descriptor = &value[1..end + 1];
     Ok((dtype_from_npy(descriptor)?, parse_shape(header)?))
 }
 
@@ -153,6 +246,12 @@ pub fn save_npy(path: impl AsRef<Path>, tensor: &Tensor) -> Result<()> {
         ));
     }
     let descriptor = dtype_npy(tensor.dtype())?;
+    if tensor.nbytes() > MAX_IO_BYTES {
+        return Err(Error::new(
+            ErrorKind::Serialization,
+            "NumPy output exceeds size limit",
+        ));
+    }
     let shape = tensor.shape().dims();
     let shape_text = if shape.is_empty() {
         "()".to_owned()
@@ -184,11 +283,17 @@ pub fn save_npy(path: impl AsRef<Path>, tensor: &Tensor) -> Result<()> {
 
 /// Loads a tensor from NumPy `.npy` format.
 pub fn load_npy(path: impl AsRef<Path>) -> Result<Tensor> {
-    let input = fs::read(path).map_err(io_error)?;
+    let input = read_limited(path)?;
     if input.len() < 10 || &input[..6] != b"\x93NUMPY" {
         return Err(Error::new(ErrorKind::Serialization, "invalid NumPy magic"));
     }
     let major = input[6];
+    if input[7] != 0 {
+        return Err(Error::new(
+            ErrorKind::Serialization,
+            "unsupported NumPy minor version",
+        ));
+    }
     let header_len = if major == 1 {
         u16::from_le_bytes([input[8], input[9]]) as usize
     } else if major == 2 {
@@ -209,22 +314,45 @@ pub fn load_npy(path: impl AsRef<Path>) -> Result<Tensor> {
     let header_end = header_start
         .checked_add(header_len)
         .ok_or_else(|| Error::new(ErrorKind::Serialization, "NumPy header overflow"))?;
-    if header_end > input.len() {
+    if header_len > MAX_NPY_HEADER_BYTES || header_end > input.len() {
         return Err(Error::new(
             ErrorKind::Serialization,
-            "truncated NumPy header",
+            "NumPy header exceeds limit or is truncated",
         ));
     }
     let header = std::str::from_utf8(&input[header_start..header_end])
         .map_err(|_| Error::new(ErrorKind::Serialization, "invalid NumPy header UTF-8"))?;
     let (dtype, dimensions) = parse_npy_header(header)?;
+    if parse_fortran_order(header)? {
+        return Err(Error::new(
+            ErrorKind::Serialization,
+            "Fortran-ordered NumPy arrays are unsupported",
+        ));
+    }
+    if dimensions.len() > 64 || dimensions.iter().any(|dimension| *dimension > 100_000_000) {
+        return Err(Error::new(
+            ErrorKind::Serialization,
+            "NumPy dimension exceeds element limit",
+        ));
+    }
+    validate_dimensions(&dimensions)?;
     let shape = Shape::new(dimensions)?;
     let payload = &input[header_end..];
     let element_size = dtype.element_size();
-    if payload.len() != shape.numel() * element_size {
+    let expected_payload = shape
+        .numel()
+        .checked_mul(element_size)
+        .ok_or_else(|| Error::new(ErrorKind::Serialization, "NumPy payload size overflow"))?;
+    if expected_payload > MAX_IO_BYTES || payload.len() != expected_payload {
         return Err(Error::new(
             ErrorKind::Serialization,
             "NumPy payload length mismatch",
+        ));
+    }
+    if dtype == DType::Bool && payload.iter().any(|value| *value > 1) {
+        return Err(Error::new(
+            ErrorKind::Serialization,
+            "invalid NumPy boolean payload",
         ));
     }
     let mut tensor = Tensor::full(shape, Scalar::Float(0.0), TensorOptions::with_dtype(dtype))?;
@@ -255,7 +383,8 @@ pub fn load_npy(path: impl AsRef<Path>) -> Result<Tensor> {
 
 /// Reads a UTF-8 text file line by line.
 pub fn read_lines(path: impl AsRef<Path>) -> Result<Vec<String>> {
-    let text = fs::read_to_string(path).map_err(io_error)?;
+    let text = String::from_utf8(read_limited(path)?)
+        .map_err(|error| Error::new(ErrorKind::Serialization, error.to_string()))?;
     Ok(text.lines().map(ToOwned::to_owned).collect())
 }
 
@@ -267,7 +396,8 @@ pub fn read_csv(path: impl AsRef<Path>, delimiter: char) -> Result<Vec<Vec<Strin
             "CSV delimiter cannot be a quote",
         ));
     }
-    let text = fs::read_to_string(path).map_err(io_error)?;
+    let text = String::from_utf8(read_limited(path)?)
+        .map_err(|error| Error::new(ErrorKind::Serialization, error.to_string()))?;
     let mut rows = Vec::new();
     for line in text.lines() {
         let mut row = Vec::new();
@@ -305,10 +435,23 @@ pub fn read_csv(path: impl AsRef<Path>, delimiter: char) -> Result<Vec<Vec<Strin
 mod tests {
     use super::*;
 
+    fn test_path(extension: &str) -> std::path::PathBuf {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("target");
+        fs::create_dir_all(&directory).unwrap();
+        directory.join(format!(
+            "rustorch-io-test-{}.{}",
+            std::process::id(),
+            extension
+        ))
+    }
+
     #[test]
     fn npy_round_trip() {
         let tensor = Tensor::from_slice_f64(&[1.0, 2.5, -3.0], [3]).unwrap();
-        let path = std::env::temp_dir().join(format!("rustorch-phase5-{}.npy", std::process::id()));
+        let path = test_path("npy");
         save_npy(&path, &tensor).unwrap();
         let restored = load_npy(&path).unwrap();
         assert_eq!(restored.shape(), tensor.shape());
@@ -318,8 +461,37 @@ mod tests {
     }
 
     #[test]
+    fn npy_loader_rejects_fortran_order() {
+        let tensor = Tensor::from_slice_f64(&[1.0, 2.0], [2]).unwrap();
+        let path = test_path("bad-npy");
+        save_npy(&path, &tensor).unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        let marker = b"'fortran_order': False";
+        let position = bytes
+            .windows(marker.len())
+            .position(|window| window == marker)
+            .unwrap();
+        bytes[position + marker.len() - 5] = b'T';
+        fs::write(&path, bytes).unwrap();
+        assert!(load_npy(&path).is_err());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn npy_loader_rejects_truncated_payload() {
+        let tensor = Tensor::from_slice_f32(&[1.0, 2.0], [2]).unwrap();
+        let path = test_path("truncated-npy");
+        save_npy(&path, &tensor).unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.pop();
+        fs::write(&path, bytes).unwrap();
+        assert!(load_npy(&path).is_err());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
     fn csv_quotes_and_lines() {
-        let path = std::env::temp_dir().join(format!("rustorch-phase5-{}.csv", std::process::id()));
+        let path = test_path("csv");
         fs::write(&path, "name,value\n\"Doe, Jane\",\"10\"\n").unwrap();
         let rows = read_csv(&path, ',').unwrap();
         assert_eq!(rows[1], vec!["Doe, Jane", "10"]);

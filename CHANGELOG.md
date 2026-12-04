@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Added bounded background-worker prefetch for map-style and iterable data
+  loaders, with cancellation-aware shutdown and ordering tests.
+- Hardened graph shape inference, ONNX protobuf metadata/initializer encoding,
+  and the flattened-value-count C ABI contract; validated a float64 export with
+  the ONNX checker.
+- Replaced the abbreviated license file with the canonical Apache-2.0 text.
+- Made the pinned reference script reject mismatched environments and use
+  fixed expected values while comparing real Rust outputs against PyTorch.
 - Added the Rust workspace and crate boundaries.
 - Added status, error, compatibility, and benchmark report foundations.
 - Added pinned PyTorch differential-test tooling.

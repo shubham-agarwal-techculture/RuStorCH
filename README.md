@@ -68,3 +68,5 @@ Phase 8 provides an experimental CPU Graph IR, trace, replay, serialization,
 ONNX protobuf export, C ABI, C++ RAII header, and software-reference CUDA/MPS
 lowering. Native accelerator runtimes remain unavailable until SDK/runtime
 integration is implemented.
+For the dependency-ordered completion roadmap covering remaining earlier and
+later work, see [RUSTORCH_REMAINING_IMPLEMENTATION_PLAN.md](./RUSTORCH_REMAINING_IMPLEMENTATION_PLAN.md).

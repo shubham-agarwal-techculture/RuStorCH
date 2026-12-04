@@ -16,11 +16,21 @@ api:
   nn:
     status: experimental
   data:
-    status: unsupported
+    status: experimental
+    operations:
+      vector_dataset: experimental
+      samplers: experimental
+      synchronous_loader: experimental
+      workers_prefetch: experimental
   optim:
     status: experimental
   serialize:
-    status: unsupported
+    status: experimental
+    operations:
+      tensor_bytes: experimental
+      state_dict: experimental
+      checkpoint: experimental
+      safetensors: unsupported
   compile:
     status: experimental
     operations:
@@ -38,7 +48,19 @@ api:
       cuda_native_lowering: unsupported
       mps_native_lowering: unsupported
   distributed:
-    status: unsupported
+    status: experimental
+    operations:
+      process_groups: experimental
+      in_process_collectives: experimental
+      tcp_collectives: unsupported
+      shared_memory_collectives: unsupported
+      ddp: unsupported
+      distributed_checkpoint: unsupported
+  profiling:
+    status: experimental
+    operations:
+      benchmark_stats: experimental
+      profile_events: experimental
 backends:
   cpu:
     status: experimental

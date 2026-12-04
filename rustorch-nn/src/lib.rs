@@ -41,6 +41,21 @@ impl Parameter {
         self.value.zero_grad();
     }
 
+    /// Sets an explicit parameter gradient for optimizer use.
+    pub fn set_grad(&mut self, gradient: Tensor) -> Result<()> {
+        self.value.set_grad(gradient)
+    }
+
+    /// Scales the accumulated gradient in place.
+    pub fn scale_grad_(&mut self, scale: f64) -> Result<()> {
+        self.value.scale_grad_(scale)
+    }
+
+    /// Clamps each accumulated gradient element.
+    pub fn clamp_grad_(&mut self, min: f64, max: f64) -> Result<()> {
+        self.value.clamp_grad_(min, max)
+    }
+
     /// Sets requires-grad state.
     pub fn requires_grad(mut self, enabled: bool) -> Result<Self> {
         self.value = self.value.requires_grad_(enabled)?;
@@ -61,6 +76,20 @@ pub trait Module {
     /// Returns mutable trainable parameters.
     fn parameters_mut(&mut self) -> Vec<&mut Parameter> {
         Vec::new()
+    }
+
+    /// Returns trainable parameters keyed by their module-local names.
+    fn named_parameters(&self) -> BTreeMap<String, &Parameter> {
+        self.parameters()
+            .into_iter()
+            .enumerate()
+            .map(|(index, parameter)| (index.to_string(), parameter))
+            .collect()
+    }
+
+    /// Returns registered non-trainable buffers keyed by their module-local names.
+    fn named_buffers(&self) -> BTreeMap<String, Tensor> {
+        BTreeMap::new()
     }
 
     /// Exports module parameters to an in-memory state dict.
@@ -190,6 +219,15 @@ impl Module for Linear {
         result
     }
 
+    fn named_parameters(&self) -> BTreeMap<String, &Parameter> {
+        let mut result = BTreeMap::new();
+        result.insert("weight".to_owned(), &self.weight);
+        if let Some(bias) = &self.bias {
+            result.insert("bias".to_owned(), bias);
+        }
+        result
+    }
+
     fn state_dict(&self) -> BTreeMap<String, Tensor> {
         let mut state = BTreeMap::new();
         state.insert("weight".to_owned(), self.weight.value().clone());
@@ -293,11 +331,308 @@ impl Module for Sequential {
         result
     }
 
+    fn named_parameters(&self) -> BTreeMap<String, &Parameter> {
+        let mut result = BTreeMap::new();
+        for (index, module) in self.modules.iter().enumerate() {
+            for (name, parameter) in module.named_parameters() {
+                result.insert(format!("{index}.{name}"), parameter);
+            }
+        }
+        result
+    }
+
+    fn named_buffers(&self) -> BTreeMap<String, Tensor> {
+        let mut result = BTreeMap::new();
+        for (index, module) in self.modules.iter().enumerate() {
+            for (name, buffer) in module.named_buffers() {
+                result.insert(format!("{index}.{name}"), buffer);
+            }
+        }
+        result
+    }
+
+    fn state_dict(&self) -> BTreeMap<String, Tensor> {
+        let mut result = BTreeMap::new();
+        for (index, module) in self.modules.iter().enumerate() {
+            for (name, tensor) in module.state_dict() {
+                result.insert(format!("{index}.{name}"), tensor);
+            }
+        }
+        result
+    }
+
+    fn load_state_dict(&mut self, state: &BTreeMap<String, Tensor>) -> Result<()> {
+        for (index, module) in self.modules.iter_mut().enumerate() {
+            let prefix = format!("{index}.");
+            let child_state = state
+                .iter()
+                .filter_map(|(name, tensor)| {
+                    name.strip_prefix(&prefix)
+                        .map(|local| (local.to_owned(), tensor.clone()))
+                })
+                .collect();
+            module.load_state_dict(&child_state)?;
+        }
+        Ok(())
+    }
+
     fn train(&mut self, enabled: bool) {
         self.training = enabled;
         for module in &mut self.modules {
             module.train(enabled);
         }
+    }
+}
+
+/// An ordered collection of child modules with recursive parameter and state traversal.
+pub struct ModuleList {
+    modules: Vec<Box<dyn Module>>,
+    training: bool,
+}
+
+impl std::fmt::Debug for ModuleList {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ModuleList")
+            .field("module_count", &self.modules.len())
+            .field("training", &self.training)
+            .finish()
+    }
+}
+
+impl ModuleList {
+    /// Creates an empty module list.
+    pub fn new() -> Self {
+        Self {
+            modules: Vec::new(),
+            training: true,
+        }
+    }
+
+    /// Appends a module and returns the list for builder-style construction.
+    pub fn append(mut self, module: impl Module + 'static) -> Self {
+        self.modules.push(Box::new(module));
+        self
+    }
+
+    /// Adds a module to the list.
+    pub fn push(&mut self, module: impl Module + 'static) {
+        self.modules.push(Box::new(module));
+    }
+
+    /// Returns the number of child modules.
+    pub fn len(&self) -> usize {
+        self.modules.len()
+    }
+
+    /// Returns whether the list is empty.
+    pub fn is_empty(&self) -> bool {
+        self.modules.is_empty()
+    }
+
+    /// Returns an indexed child module.
+    pub fn get(&self, index: usize) -> Option<&dyn Module> {
+        self.modules.get(index).map(Box::as_ref)
+    }
+}
+
+impl Default for ModuleList {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Module for ModuleList {
+    fn forward(&self, input: &Tensor) -> Result<Tensor> {
+        let mut output = input.clone();
+        for module in &self.modules {
+            output = module.forward(&output)?;
+        }
+        Ok(output)
+    }
+
+    fn parameters(&self) -> Vec<&Parameter> {
+        self.modules
+            .iter()
+            .flat_map(|module| module.parameters())
+            .collect()
+    }
+
+    fn parameters_mut(&mut self) -> Vec<&mut Parameter> {
+        self.modules
+            .iter_mut()
+            .flat_map(|module| module.parameters_mut())
+            .collect()
+    }
+
+    fn named_parameters(&self) -> BTreeMap<String, &Parameter> {
+        let mut result = BTreeMap::new();
+        for (index, module) in self.modules.iter().enumerate() {
+            for (name, parameter) in module.named_parameters() {
+                result.insert(format!("{index}.{name}"), parameter);
+            }
+        }
+        result
+    }
+
+    fn named_buffers(&self) -> BTreeMap<String, Tensor> {
+        let mut result = BTreeMap::new();
+        for (index, module) in self.modules.iter().enumerate() {
+            for (name, buffer) in module.named_buffers() {
+                result.insert(format!("{index}.{name}"), buffer);
+            }
+        }
+        result
+    }
+
+    fn state_dict(&self) -> BTreeMap<String, Tensor> {
+        let mut result = BTreeMap::new();
+        for (index, module) in self.modules.iter().enumerate() {
+            for (name, tensor) in module.state_dict() {
+                result.insert(format!("{index}.{name}"), tensor);
+            }
+        }
+        result
+    }
+
+    fn load_state_dict(&mut self, state: &BTreeMap<String, Tensor>) -> Result<()> {
+        for (index, module) in self.modules.iter_mut().enumerate() {
+            let prefix = format!("{index}.");
+            let child_state = state
+                .iter()
+                .filter_map(|(name, tensor)| {
+                    name.strip_prefix(&prefix)
+                        .map(|local| (local.to_owned(), tensor.clone()))
+                })
+                .collect();
+            module.load_state_dict(&child_state)?;
+        }
+        Ok(())
+    }
+
+    fn train(&mut self, enabled: bool) {
+        self.training = enabled;
+        for module in &mut self.modules {
+            module.train(enabled);
+        }
+    }
+}
+
+/// A lexically ordered collection of named child modules.
+#[derive(Default)]
+pub struct ModuleDict {
+    modules: BTreeMap<String, Box<dyn Module>>,
+}
+
+impl std::fmt::Debug for ModuleDict {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ModuleDict")
+            .field("keys", &self.modules.keys())
+            .finish()
+    }
+}
+
+impl ModuleDict {
+    /// Creates an empty module dictionary.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts/replaces a named module.
+    pub fn insert(
+        &mut self,
+        name: impl Into<String>,
+        module: impl Module + 'static,
+    ) -> Option<Box<dyn Module>> {
+        self.modules.insert(name.into(), Box::new(module))
+    }
+
+    /// Gets a named child module.
+    pub fn get(&self, name: &str) -> Option<&dyn Module> {
+        self.modules.get(name).map(Box::as_ref)
+    }
+
+    /// Runs one named child module.
+    pub fn forward(&self, name: &str, input: &Tensor) -> Result<Tensor> {
+        self.get(name)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidShape, "ModuleDict key was not found"))?
+            .forward(input)
+    }
+
+    /// Returns the number of child modules.
+    pub fn len(&self) -> usize {
+        self.modules.len()
+    }
+
+    /// Returns whether the dictionary is empty.
+    pub fn is_empty(&self) -> bool {
+        self.modules.is_empty()
+    }
+
+    /// Returns all trainable parameters.
+    pub fn parameters(&self) -> Vec<&Parameter> {
+        self.modules
+            .values()
+            .flat_map(|module| module.parameters())
+            .collect()
+    }
+
+    /// Returns mutable trainable parameters.
+    pub fn parameters_mut(&mut self) -> Vec<&mut Parameter> {
+        self.modules
+            .values_mut()
+            .flat_map(|module| module.parameters_mut())
+            .collect()
+    }
+
+    /// Returns fully qualified parameter names.
+    pub fn named_parameters(&self) -> BTreeMap<String, &Parameter> {
+        let mut result = BTreeMap::new();
+        for (key, module) in &self.modules {
+            for (name, parameter) in module.named_parameters() {
+                result.insert(format!("{key}.{name}"), parameter);
+            }
+        }
+        result
+    }
+
+    /// Returns fully qualified buffer names.
+    pub fn named_buffers(&self) -> BTreeMap<String, Tensor> {
+        let mut result = BTreeMap::new();
+        for (key, module) in &self.modules {
+            for (name, buffer) in module.named_buffers() {
+                result.insert(format!("{key}.{name}"), buffer);
+            }
+        }
+        result
+    }
+
+    /// Exports child module state under fully qualified names.
+    pub fn state_dict(&self) -> BTreeMap<String, Tensor> {
+        let mut result = BTreeMap::new();
+        for (key, module) in &self.modules {
+            for (name, tensor) in module.state_dict() {
+                result.insert(format!("{key}.{name}"), tensor);
+            }
+        }
+        result
+    }
+
+    /// Loads child module state from fully qualified names.
+    pub fn load_state_dict(&mut self, state: &BTreeMap<String, Tensor>) -> Result<()> {
+        for (key, module) in &mut self.modules {
+            let prefix = format!("{key}.");
+            let child_state = state
+                .iter()
+                .filter_map(|(name, tensor)| {
+                    name.strip_prefix(&prefix)
+                        .map(|local| (local.to_owned(), tensor.clone()))
+                })
+                .collect();
+            module.load_state_dict(&child_state)?;
+        }
+        Ok(())
     }
 }
 
@@ -405,5 +740,34 @@ mod tests {
             l1_loss(&prediction, &target).unwrap().as_f64_vec(),
             vec![1.0]
         );
+    }
+
+    #[test]
+    fn containers_preserve_names_through_recursive_state_traversal() {
+        let mut modules = ModuleDict::new();
+        modules.insert(
+            "encoder",
+            ModuleList::new().append(Linear::new(2, 2, true).unwrap()),
+        );
+        assert_eq!(
+            modules
+                .named_parameters()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec!["encoder.0.bias".to_owned(), "encoder.0.weight".to_owned()]
+        );
+        let state = modules.state_dict();
+        assert!(state.contains_key("encoder.0.weight"));
+        modules.load_state_dict(&state).unwrap();
+    }
+
+    #[test]
+    fn sequential_state_dict_uses_child_names() {
+        let mut model = Sequential::new().append(Linear::new(2, 1, true).unwrap());
+        let state = model.state_dict();
+        assert!(state.contains_key("0.weight"));
+        assert!(state.contains_key("0.bias"));
+        model.load_state_dict(&state).unwrap();
     }
 }

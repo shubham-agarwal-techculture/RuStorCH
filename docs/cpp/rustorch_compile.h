@@ -16,12 +16,15 @@ int64_t rustorch_compile_load_graph(const uint8_t* payload, size_t payload_len);
 
 int32_t rustorch_compile_unload_graph(int64_t handle);
 
+// input_value_count and output_value_count are flattened f64 element counts,
+// not the number of graph inputs or outputs. Input tensors are concatenated
+// in graph-input order; output tensors are concatenated in graph-output order.
 int32_t rustorch_compile_run_f64(
     int64_t handle,
     const double* inputs,
-    size_t input_count,
+    size_t input_value_count,
     double* outputs,
-    size_t output_count
+    size_t output_value_count
 );
 
 #ifdef __cplusplus

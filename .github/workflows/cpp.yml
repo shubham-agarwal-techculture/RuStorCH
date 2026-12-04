@@ -1,0 +1,16 @@
+name: C++ ABI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  cpp-interop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo build -p rustorch-compile --lib
+      - run: c++ -std=c++14 -Wall -Wextra -Werror -I docs/cpp docs/cpp/smoke.cpp -L target/debug -lrustorch_compile -Wl,-rpath,$PWD/target/debug -o target/cpp-smoke
+      - run: target/cpp-smoke

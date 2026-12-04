@@ -14,8 +14,12 @@ export, accelerator lowering contracts, C ABI exports, and a C/C++ header.
 - Dead-node elimination with an optimization report.
 - Versioned binary graph encoding and decoding.
 - ONNX ModelProto-compatible protobuf writer for the supported operator subset.
+- ONNX shape inference, ONNX tensor raw-data initializers for float32/float64,
+  and a smoke export validated with ONNX 1.18.0's checker.
 - Explicit CUDA/MPS lowering rejection with typed backend errors.
 - C ABI graph load, run, unload, ABI-version, and error APIs.
+- C ABI input/output counts are flattened f64 element counts; multi-input
+  execution and count mismatch handling have focused tests.
 - C-compatible C++ header for ABI declarations.
 - Focused tests for replay, round trips, optimization, ONNX encoding,
   accelerator rejection, malformed graphs, and C ABI execution.
@@ -25,8 +29,10 @@ export, accelerator lowering contracts, C ABI exports, and a C/C++ header.
 - Native CUDA/MPS hardware kernel lowering and device memory management.
 - General convolution trace APIs.
 - Full optimization pass implementation.
-- General ONNX import or all-operator export.
-- C++ RAII wrapper library.
+- General ONNX import, reshape export, and non-float32/float64 initializer
+  export.
+- C++ RAII wrapper compilation/runtime integration (no C++ compiler is
+  available in the current validation environment).
 - TorchScript or `torch.compile` parity.
 
 ## Validation

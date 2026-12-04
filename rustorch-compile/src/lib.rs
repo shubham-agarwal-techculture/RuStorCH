@@ -17,6 +17,7 @@ const GRAPH_MAGIC: &[u8; 8] = b"R8GRAPH\0";
 const MAX_GRAPH_NODES: usize = 4096;
 const MAX_GRAPH_VALUES: usize = 4096;
 const MAX_GRAPH_BYTES: usize = 256 * 1024 * 1024;
+const MAX_C_ABI_ELEMENTS: usize = MAX_GRAPH_BYTES / std::mem::size_of::<f64>();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraphOp {
@@ -96,7 +97,7 @@ pub struct Graph {
 }
 
 impl Graph {
-    pub fn validate(&self) -> Result<()> {
+    fn value_metadata(&self) -> Result<BTreeMap<u64, GraphValue>> {
         if self.format_major != GRAPH_FORMAT_MAJOR {
             return Err(Error::new(
                 ErrorKind::Serialization,
@@ -139,39 +140,32 @@ impl Graph {
                     "duplicate graph node id",
                 ));
             }
-            if node.inputs.is_empty() {
-                return Err(Error::new(
-                    ErrorKind::InvalidShape,
-                    "graph node has no inputs",
-                ));
-            }
-            for input in &node.inputs {
-                if !values.contains_key(input) {
-                    return Err(Error::new(
-                        ErrorKind::InvalidShape,
-                        format!("node {} references unknown value {input}", node.id),
-                    ));
-                }
-            }
             if values.contains_key(&node.output) {
                 return Err(Error::new(
                     ErrorKind::InvalidShape,
                     "duplicate graph value id",
                 ));
             }
-            let input_value = values.get(&node.inputs[0]).expect("input checked");
-            values.insert(
-                node.output,
-                GraphValue {
-                    id: node.output,
-                    name: format!("{}_{}", node.op.name(), node.output),
-                    dtype: input_value.dtype,
-                    shape: input_value.shape.clone(),
-                    layout: Layout::Strided,
-                    device: input_value.device,
-                },
-            );
+            let inputs = node
+                .inputs
+                .iter()
+                .map(|input| {
+                    values.get(input).ok_or_else(|| {
+                        Error::new(
+                            ErrorKind::InvalidShape,
+                            format!("node {} references unknown value {input}", node.id),
+                        )
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let inferred = infer_node_value(node, &inputs)?;
+            values.insert(node.output, inferred);
         }
+        Ok(values)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let values = self.value_metadata()?;
         for output in &self.outputs {
             if !values.contains_key(output) {
                 return Err(Error::new(
@@ -182,6 +176,110 @@ impl Graph {
         }
         Ok(())
     }
+}
+
+fn infer_node_value(node: &GraphNode, inputs: &[&GraphValue]) -> Result<GraphValue> {
+    let invalid = || {
+        Error::new(
+            ErrorKind::InvalidShape,
+            format!("invalid input or attributes for {}", node.op.name()),
+        )
+    };
+    let first = inputs.first().ok_or_else(invalid)?;
+    let shape = match node.op {
+        GraphOp::Add | GraphOp::Sub | GraphOp::Mul | GraphOp::Div => {
+            if inputs.len() != 2 || inputs[0].dtype != inputs[1].dtype {
+                return Err(invalid());
+            }
+            broadcast_shape(inputs[0].shape.dims(), inputs[1].shape.dims()).ok_or_else(invalid)?
+        }
+        GraphOp::MatMul => {
+            if inputs.len() != 2 || inputs[0].dtype != inputs[1].dtype {
+                return Err(invalid());
+            }
+            let left = inputs[0].shape.dims();
+            let right = inputs[1].shape.dims();
+            if left.len() != 2 || right.len() != 2 || left[1] != right[0] {
+                return Err(invalid());
+            }
+            vec![left[0], right[1]]
+        }
+        GraphOp::Transpose => {
+            if inputs.len() != 1 {
+                return Err(invalid());
+            }
+            let rank = first.shape.rank();
+            let permutation = match node.attributes.first() {
+                Some(GraphAttribute::Permutation(permutation)) => permutation.clone(),
+                None if rank == 2 => vec![1, 0],
+                _ => return Err(invalid()),
+            };
+            if permutation.len() != rank
+                || permutation.iter().any(|dimension| *dimension >= rank)
+                || permutation.iter().copied().collect::<BTreeSet<_>>().len() != rank
+            {
+                return Err(invalid());
+            }
+            permutation
+                .iter()
+                .map(|dimension| first.shape.dims()[*dimension])
+                .collect()
+        }
+        GraphOp::Reshape => {
+            if inputs.len() != 1 {
+                return Err(invalid());
+            }
+            let Some(GraphAttribute::Shape(shape)) = node.attributes.first() else {
+                return Err(invalid());
+            };
+            let shape = Shape::new(shape.clone())?;
+            if shape.numel() != first.shape.numel() {
+                return Err(invalid());
+            }
+            shape.dims().to_vec()
+        }
+        GraphOp::Relu | GraphOp::Neg => {
+            if inputs.len() != 1 {
+                return Err(invalid());
+            }
+            first.shape.dims().to_vec()
+        }
+        GraphOp::Sum => {
+            if inputs.len() != 1 {
+                return Err(invalid());
+            }
+            Vec::new()
+        }
+    };
+    Ok(GraphValue {
+        id: node.output,
+        name: format!("{}_{}", node.op.name(), node.output),
+        dtype: first.dtype,
+        shape: Shape::new(shape)?,
+        layout: Layout::Strided,
+        device: first.device,
+    })
+}
+
+fn broadcast_shape(left: &[usize], right: &[usize]) -> Option<Vec<usize>> {
+    let rank = left.len().max(right.len());
+    let mut output = Vec::with_capacity(rank);
+    for offset in 0..rank {
+        let left_dim = left
+            .len()
+            .checked_sub(offset + 1)
+            .map_or(1, |index| left[index]);
+        let right_dim = right
+            .len()
+            .checked_sub(offset + 1)
+            .map_or(1, |index| right[index]);
+        if left_dim != right_dim && left_dim != 1 && right_dim != 1 {
+            return None;
+        }
+        output.push(if left_dim == 1 { right_dim } else { left_dim });
+    }
+    output.reverse();
+    Some(output)
 }
 
 #[derive(Debug)]
@@ -254,22 +352,17 @@ impl GraphBuilder {
             .next_id
             .checked_add(1)
             .ok_or_else(|| Error::new(ErrorKind::InvalidShape, "graph id overflow"))?;
-        self.nodes.push(GraphNode {
+        let node = GraphNode {
             id,
             op,
             inputs: inputs.iter().map(|value| value.id).collect(),
             output: id,
             attributes,
             annotation: Some(annotation.into()),
-        });
-        Ok(GraphValue {
-            id,
-            name: format!("{}_{}", op.name(), id),
-            dtype: inputs[0].dtype,
-            shape: inputs[0].shape.clone(),
-            layout: Layout::Strided,
-            device: inputs[0].device,
-        })
+        };
+        let inferred = infer_node_value(&node, &inputs.iter().collect::<Vec<_>>())?;
+        self.nodes.push(node);
+        Ok(inferred)
     }
 
     pub fn finish(mut self, outputs: &[GraphValue]) -> Result<Graph> {
@@ -1000,44 +1093,90 @@ fn onnx_value_info(value: &GraphValue) -> Vec<u8> {
     output
 }
 
-fn onnx_initializer(constant: &GraphConstant) -> Vec<u8> {
+fn onnx_initializer(constant: &GraphConstant) -> Result<Vec<u8>> {
+    let dtype = constant.tensor.dtype();
+    if !matches!(dtype, DType::Float32 | DType::Float64) {
+        return Err(Error::new(
+            ErrorKind::UnsupportedOperator,
+            format!("ONNX initializer dtype {dtype:?} is not implemented"),
+        ));
+    }
     let mut output = Vec::new();
     for dimension in constant.tensor.shape().dims() {
         protobuf_field_varint(&mut output, 1, *dimension as u64);
     }
-    protobuf_field_varint(
-        &mut output,
-        2,
-        u64::from(onnx_dtype(constant.tensor.dtype())),
-    );
-    if constant.tensor.dtype() == DType::Float32 {
-        let mut floats = Vec::new();
-        for value in constant.tensor.as_f64_vec() {
-            floats.extend_from_slice(&(value as f32).to_le_bytes());
+    protobuf_field_varint(&mut output, 2, u64::from(onnx_dtype(dtype)));
+    let mut raw_data = Vec::new();
+    for value in constant.tensor.as_f64_vec() {
+        match dtype {
+            DType::Float32 => {
+                #[allow(clippy::cast_possible_truncation)]
+                let value = value as f32;
+                raw_data.extend_from_slice(&value.to_le_bytes());
+            }
+            DType::Float64 => raw_data.extend_from_slice(&value.to_le_bytes()),
+            _ => unreachable!("initializer dtype was checked"),
         }
-        protobuf_field_bytes(&mut output, 4, &floats);
-    } else if constant.tensor.dtype() == DType::Float64 {
-        let mut doubles = Vec::new();
-        for value in constant.tensor.as_f64_vec() {
-            doubles.extend_from_slice(&value.to_le_bytes());
-        }
-        protobuf_field_bytes(&mut output, 11, &doubles);
     }
+    protobuf_field_bytes(&mut output, 9, &raw_data);
     protobuf_field_bytes(&mut output, 8, constant.name.as_bytes());
-    output
+    Ok(output)
 }
 
-fn onnx_node(node: &GraphNode) -> Vec<u8> {
+fn onnx_attribute_int(name: &[u8], value: i64) -> Vec<u8> {
+    let mut attribute = Vec::new();
+    protobuf_field_bytes(&mut attribute, 1, name);
+    protobuf_field_varint(&mut attribute, 3, u64::from_ne_bytes(value.to_ne_bytes()));
+    protobuf_field_varint(&mut attribute, 20, 2);
+    attribute
+}
+
+fn onnx_attribute_ints(name: &[u8], values: &[usize]) -> Vec<u8> {
+    let mut attribute = Vec::new();
+    protobuf_field_bytes(&mut attribute, 1, name);
+    let mut packed = Vec::new();
+    for value in values {
+        protobuf_varint(&mut packed, *value as u64);
+    }
+    protobuf_field_bytes(&mut attribute, 8, &packed);
+    protobuf_field_varint(&mut attribute, 20, 7);
+    attribute
+}
+
+fn onnx_node(node: &GraphNode, names: &BTreeMap<u64, String>) -> Result<Vec<u8>> {
     let mut output = Vec::new();
     for input in &node.inputs {
-        protobuf_field_bytes(&mut output, 1, format!("value{input}").as_bytes());
+        let name = names.get(input).ok_or_else(|| {
+            Error::new(ErrorKind::InvalidShape, "ONNX node input name is missing")
+        })?;
+        protobuf_field_bytes(&mut output, 1, name.as_bytes());
     }
-    protobuf_field_bytes(&mut output, 2, format!("value{}", node.output).as_bytes());
+    let output_name = names
+        .get(&node.output)
+        .ok_or_else(|| Error::new(ErrorKind::InvalidShape, "ONNX node output name is missing"))?;
+    protobuf_field_bytes(&mut output, 2, output_name.as_bytes());
     protobuf_field_bytes(&mut output, 4, node.op.name().as_bytes());
     if let Some(annotation) = &node.annotation {
-        protobuf_field_bytes(&mut output, 10, annotation.as_bytes());
+        protobuf_field_bytes(&mut output, 3, annotation.as_bytes());
     }
-    output
+    match node.op {
+        GraphOp::Transpose => {
+            if let Some(GraphAttribute::Permutation(permutation)) = node.attributes.first() {
+                protobuf_field_bytes(&mut output, 5, &onnx_attribute_ints(b"perm", permutation));
+            }
+        }
+        GraphOp::Sum => {
+            protobuf_field_bytes(&mut output, 5, &onnx_attribute_int(b"keepdims", 0));
+        }
+        GraphOp::Reshape => {
+            return Err(Error::new(
+                ErrorKind::UnsupportedOperator,
+                "ONNX Reshape export is not implemented",
+            ));
+        }
+        _ => {}
+    }
+    Ok(output)
 }
 
 /// Writes a bounded ONNX ModelProto-compatible protobuf payload.
@@ -1046,45 +1185,47 @@ fn onnx_node(node: &GraphNode) -> Vec<u8> {
 /// It is not a general ONNX parser or serializer.
 pub fn export_onnx_protobuf(graph: &Graph) -> Result<Vec<u8>> {
     graph.validate()?;
+    let metadata = graph.value_metadata()?;
+    let mut names = BTreeMap::<u64, String>::new();
+    for input in &graph.inputs {
+        names.insert(input.id, input.name.clone());
+    }
+    for constant in &graph.constants {
+        names.insert(constant.value_id, constant.name.clone());
+    }
+    for node in &graph.nodes {
+        names.insert(node.output, format!("value{}", node.output));
+    }
+    let unique_names = names.values().collect::<BTreeSet<_>>();
+    if unique_names.len() != names.len() {
+        return Err(Error::new(
+            ErrorKind::InvalidShape,
+            "ONNX value names must be unique",
+        ));
+    }
 
     let mut graph_proto = Vec::new();
     for node in &graph.nodes {
-        protobuf_field_bytes(&mut graph_proto, 1, &onnx_node(node));
+        protobuf_field_bytes(&mut graph_proto, 1, &onnx_node(node, &names)?);
     }
     protobuf_field_bytes(&mut graph_proto, 2, graph.name.as_bytes());
     for constant in &graph.constants {
-        protobuf_field_bytes(&mut graph_proto, 5, &onnx_initializer(constant));
+        protobuf_field_bytes(&mut graph_proto, 5, &onnx_initializer(constant)?);
     }
     for input in &graph.inputs {
         protobuf_field_bytes(&mut graph_proto, 11, &onnx_value_info(input));
     }
     for output_id in &graph.outputs {
-        if let Some(value) = graph
-            .inputs
-            .iter()
-            .find(|value| value.id == *output_id)
-            .or_else(|| {
-                graph
-                    .nodes
-                    .iter()
-                    .rev()
-                    .find_map(|node| (node.output == *output_id).then(|| &graph.inputs[0]))
-            })
-        {
-            protobuf_field_bytes(
-                &mut graph_proto,
-                12,
-                &onnx_value_info(&GraphValue {
-                    name: format!("value{output_id}"),
-                    ..value.clone()
-                }),
-            );
-        } else {
-            return Err(Error::new(
-                ErrorKind::UnsupportedOperator,
-                "cannot export graph output",
-            ));
-        }
+        let mut value = metadata.get(output_id).cloned().ok_or_else(|| {
+            Error::new(
+                ErrorKind::InvalidShape,
+                "ONNX graph output metadata is missing",
+            )
+        })?;
+        value.name = names.get(output_id).cloned().ok_or_else(|| {
+            Error::new(ErrorKind::InvalidShape, "ONNX graph output name is missing")
+        })?;
+        protobuf_field_bytes(&mut graph_proto, 12, &onnx_value_info(&value));
     }
 
     let mut opset = Vec::new();
@@ -1125,7 +1266,12 @@ pub extern "C" fn rustorch_compile_abi_version() -> u32 {
     1
 }
 
-/// Copies the latest compile ABI error and returns its byte length.
+/// Copies the latest ABI error, returning the copied length or required size for a query.
+///
+/// # Safety
+///
+/// If `output` is non-null and `capacity` is nonzero, it must be writable for
+/// `capacity` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn rustorch_compile_last_error(output: *mut u8, capacity: usize) -> usize {
     let error = c_abi_last_error_state();
@@ -1154,11 +1300,17 @@ fn c_abi_last_error_state() -> &'static Mutex<String> {
 }
 
 /// Decodes and compiles a graph payload. Returns an opaque handle or zero.
+///
+/// # Safety
+///
+/// If `payload_len` is nonzero, `payload` must point to `payload_len` readable
+/// bytes.
 #[no_mangle]
 pub unsafe extern "C" fn rustorch_compile_load_graph(
     payload: *const u8,
     payload_len: usize,
 ) -> i64 {
+    set_c_abi_error("");
     if payload.is_null() || payload_len == 0 || payload_len > MAX_GRAPH_BYTES {
         set_c_abi_error("invalid graph payload");
         return 0;
@@ -1178,9 +1330,19 @@ pub unsafe extern "C" fn rustorch_compile_load_graph(
             return 0;
         }
     };
-    let mut registry = c_abi_registry().lock().expect("C ABI registry lock");
+    let mut registry = match c_abi_registry().lock() {
+        Ok(registry) => registry,
+        Err(_) => {
+            set_c_abi_error("C ABI graph registry is poisoned");
+            return 0;
+        }
+    };
     let handle = registry.next_handle;
-    registry.next_handle = registry.next_handle.saturating_add(1);
+    let Some(next_handle) = handle.checked_add(1) else {
+        set_c_abi_error("C ABI graph handle space exhausted");
+        return 0;
+    };
+    registry.next_handle = next_handle;
     registry.graphs.insert(handle, compiled);
     handle
 }
@@ -1188,7 +1350,14 @@ pub unsafe extern "C" fn rustorch_compile_load_graph(
 /// Unloads an opaque graph handle.
 #[no_mangle]
 pub extern "C" fn rustorch_compile_unload_graph(handle: i64) -> i32 {
-    let mut registry = c_abi_registry().lock().expect("C ABI registry lock");
+    set_c_abi_error("");
+    let mut registry = match c_abi_registry().lock() {
+        Ok(registry) => registry,
+        Err(_) => {
+            set_c_abi_error("C ABI graph registry is poisoned");
+            return -1;
+        }
+    };
     if registry.graphs.remove(&handle).is_some() {
         0
     } else {
@@ -1197,7 +1366,15 @@ pub extern "C" fn rustorch_compile_unload_graph(handle: i64) -> i32 {
     }
 }
 
-/// Runs a graph with f64 input/output buffers.
+/// Runs a graph with flattened f64 value buffers.
+///
+/// `input_count` and `output_count` are element counts, not tensor counts.
+///
+/// # Safety
+///
+/// `inputs` must be readable for `input_count` elements and `outputs` must be
+/// writable for `output_count` elements. A null pointer is accepted only when
+/// its corresponding count is zero.
 #[no_mangle]
 pub unsafe extern "C" fn rustorch_compile_run_f64(
     handle: i64,
@@ -1206,19 +1383,26 @@ pub unsafe extern "C" fn rustorch_compile_run_f64(
     outputs: *mut f64,
     output_count: usize,
 ) -> i32 {
-    if inputs.is_null() || outputs.is_null() {
+    set_c_abi_error("");
+    if input_count > MAX_C_ABI_ELEMENTS || output_count > MAX_C_ABI_ELEMENTS {
+        set_c_abi_error("C ABI buffer exceeds the configured element limit");
+        return -1;
+    }
+    if (inputs.is_null() && input_count != 0) || (outputs.is_null() && output_count != 0) {
         set_c_abi_error("null C ABI buffer");
         return -1;
     }
-    let registry = c_abi_registry().lock().expect("C ABI registry lock");
+    let registry = match c_abi_registry().lock() {
+        Ok(registry) => registry,
+        Err(_) => {
+            set_c_abi_error("C ABI graph registry is poisoned");
+            return -1;
+        }
+    };
     let Some(compiled) = registry.graphs.get(&handle) else {
         set_c_abi_error("unknown graph handle");
         return -1;
     };
-    if input_count != compiled.graph.inputs.len() {
-        set_c_abi_error("graph input count mismatch");
-        return -1;
-    }
     let mut total_input_values = 0usize;
     for metadata in &compiled.graph.inputs {
         let mut numel = 1usize;
@@ -1239,8 +1423,16 @@ pub unsafe extern "C" fn rustorch_compile_run_f64(
             }
         };
     }
-    let input_values = std::slice::from_raw_parts(inputs, total_input_values);
-    let mut tensors = Vec::with_capacity(input_count);
+    if input_count != total_input_values {
+        set_c_abi_error("input value count mismatch");
+        return -1;
+    }
+    let input_values = if input_count == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(inputs, input_count)
+    };
+    let mut tensors = Vec::with_capacity(compiled.graph.inputs.len());
     let mut input_offset: usize = 0;
     for metadata in &compiled.graph.inputs {
         let mut numel = 1usize;
@@ -1283,16 +1475,15 @@ pub unsafe extern "C" fn rustorch_compile_run_f64(
         let values = tensor.as_f64_vec();
         for value in values {
             output_values.push(value);
-            if output_values.len() > output_count {
-                break;
-            }
         }
     }
     if output_values.len() != output_count {
         set_c_abi_error("graph output buffer size mismatch");
         return -1;
     }
-    std::ptr::copy_nonoverlapping(output_values.as_ptr(), outputs, output_count);
+    if output_count != 0 {
+        std::ptr::copy_nonoverlapping(output_values.as_ptr(), outputs, output_count);
+    }
     0
 }
 
@@ -1319,6 +1510,38 @@ mod tests {
         assert_eq!(outputs.len(), 1);
         assert_eq!(outputs[0].shape().dims(), &[2, 2]);
         assert_eq!(outputs[0].as_f64_vec(), vec![2.0, 1.0, 4.0, 3.0]);
+    }
+
+    #[test]
+    fn graph_builder_infers_matmul_and_rejects_bad_shapes() {
+        let mut builder = GraphBuilder::new("matmul-shapes");
+        let left = builder
+            .input("left", &[3, 4], DType::Float32, Device::Cpu)
+            .unwrap();
+        let right = builder
+            .input("right", &[4, 2], DType::Float32, Device::Cpu)
+            .unwrap();
+        let output = builder
+            .node(
+                GraphOp::MatMul,
+                &[left.clone(), right],
+                Vec::new(),
+                "matmul",
+            )
+            .unwrap();
+        assert_eq!(output.shape.dims(), &[3, 2]);
+
+        let incompatible = builder
+            .input("bad", &[5, 2], DType::Float32, Device::Cpu)
+            .unwrap();
+        assert!(builder
+            .node(
+                GraphOp::MatMul,
+                &[left, incompatible],
+                Vec::new(),
+                "invalid matmul",
+            )
+            .is_err());
     }
 
     #[test]
@@ -1362,7 +1585,13 @@ mod tests {
         let inputs = [1.0_f64, 2.0];
         let mut outputs = [0.0_f64, 0.0];
         let result = unsafe {
-            rustorch_compile_run_f64(handle, inputs.as_ptr(), 1, outputs.as_mut_ptr(), 2)
+            rustorch_compile_run_f64(
+                handle,
+                inputs.as_ptr(),
+                inputs.len(),
+                outputs.as_mut_ptr(),
+                outputs.len(),
+            )
         };
         if result != 0 {
             let mut error = [0u8; 256];
@@ -1373,7 +1602,63 @@ mod tests {
             );
         }
         assert_eq!(result, 0);
-        assert!(rustorch_compile_unload_graph(handle) == 0);
+        assert_eq!(rustorch_compile_unload_graph(handle), 0);
+    }
+
+    #[test]
+    fn c_abi_counts_flattened_values_for_multiple_inputs() {
+        let mut builder = GraphBuilder::new("two-input-add");
+        let left = builder
+            .input("left", &[2], DType::Float64, Device::Cpu)
+            .unwrap();
+        let right = builder
+            .input("right", &[2], DType::Float64, Device::Cpu)
+            .unwrap();
+        let output = builder
+            .node(GraphOp::Add, &[left, right], Vec::new(), "add")
+            .unwrap();
+        let graph = builder.finish(&[output]).unwrap();
+        let payload = encode_graph(&graph).unwrap();
+        let handle = unsafe { rustorch_compile_load_graph(payload.as_ptr(), payload.len()) };
+        assert!(handle > 0);
+
+        let inputs = [1.0, 2.0, 3.0, 4.0];
+        let mut outputs = [0.0; 2];
+        let result = unsafe {
+            rustorch_compile_run_f64(
+                handle,
+                inputs.as_ptr(),
+                inputs.len(),
+                outputs.as_mut_ptr(),
+                outputs.len(),
+            )
+        };
+        assert_eq!(result, 0);
+        assert_eq!(outputs, [4.0, 6.0]);
+
+        let wrong_count = unsafe {
+            rustorch_compile_run_f64(
+                handle,
+                inputs.as_ptr(),
+                2,
+                outputs.as_mut_ptr(),
+                outputs.len(),
+            )
+        };
+        assert_eq!(wrong_count, -1);
+        let oversized_count = unsafe {
+            rustorch_compile_run_f64(
+                handle,
+                inputs.as_ptr(),
+                inputs.len(),
+                outputs.as_mut_ptr(),
+                MAX_C_ABI_ELEMENTS + 1,
+            )
+        };
+        assert_eq!(oversized_count, -1);
+        let null_payload = unsafe { rustorch_compile_load_graph(std::ptr::null(), 8) };
+        assert_eq!(null_payload, 0);
+        assert_eq!(rustorch_compile_unload_graph(handle), 0);
     }
 
     #[test]

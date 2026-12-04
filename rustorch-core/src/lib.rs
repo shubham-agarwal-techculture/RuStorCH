@@ -561,6 +561,27 @@ impl fmt::Display for DType {
     }
 }
 
+/// Machine-readable result of a dense dtype-promotion request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromotionResult {
+    /// Left operand dtype.
+    pub left: DType,
+    /// Right operand dtype.
+    pub right: DType,
+    /// Promoted dtype, or none for an unsupported pair.
+    pub output: Option<DType>,
+}
+
+/// Returns a promotion result for differential fixtures and public validation.
+#[must_use]
+pub fn promote_dtype(left: DType, right: DType) -> PromotionResult {
+    PromotionResult {
+        left,
+        right,
+        output: DType::promote(left, right),
+    }
+}
+
 /// A scalar supported by tensor constructors and fill operations.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Scalar {
@@ -838,6 +859,8 @@ mod tests {
 
     #[test]
     fn phase7_metadata_and_promotion_are_validated() {
+        let promotion = promote_dtype(DType::Float16, DType::Float64);
+        assert_eq!(promotion.output, Some(DType::Float64));
         let metadata = QuantizedMetadata::per_tensor(
             QuantizationScheme::PerTensorAffine,
             0.5,

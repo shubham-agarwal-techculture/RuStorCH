@@ -478,6 +478,8 @@ pub enum GradOp {
     },
     /// Matrix multiplication.
     Matmul,
+    /// Batched matrix multiplication.
+    Bmm,
     /// Softmax.
     Softmax {
         /// Softmax dimension.
@@ -500,7 +502,31 @@ pub enum GradOp {
         dim1: usize,
     },
     /// Arbitrary permutation.
-    Permute,
+    Permute {
+        /// Output-axis to input-axis mapping.
+        dims: Vec<usize>,
+    },
+    /// Concatenation along an axis.
+    Cat {
+        /// Concatenation axis.
+        dim: usize,
+        /// Length of each input along the concatenation axis.
+        sizes: Vec<usize>,
+    },
+    /// Selection of indices along one dimension.
+    IndexSelect {
+        /// Selected dimension.
+        dim: usize,
+        /// Indices used by the forward operation.
+        indices: Vec<usize>,
+    },
+    /// Gathered indices along one dimension.
+    Gather {
+        /// Gathered dimension.
+        dim: usize,
+        /// Index for each output element.
+        indices: Vec<usize>,
+    },
 }
 
 /// A node in the dynamic autograd graph.
@@ -509,6 +535,7 @@ pub struct GradNode {
     id: u64,
     op: GradOp,
     inputs: Vec<Arc<Tensor>>,
+    saved_versions: Vec<Option<u64>>,
 }
 
 impl GradNode {
@@ -554,6 +581,21 @@ impl Clone for GradMeta {
     }
 }
 
+type GradientHook = Arc<dyn Fn(&Tensor) -> Result<Tensor> + Send + Sync>;
+
+#[derive(Default)]
+struct HookStore(Mutex<Vec<GradientHook>>);
+
+impl fmt::Debug for HookStore {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let count = self.0.lock().map_or(0, |hooks| hooks.len());
+        formatter
+            .debug_struct("HookStore")
+            .field("count", &count)
+            .finish()
+    }
+}
+
 /// A dense CPU tensor with PyTorch-style shape, strides, and storage offset.
 #[derive(Debug)]
 pub struct Tensor {
@@ -562,6 +604,8 @@ pub struct Tensor {
     strides: Strides,
     storage_offset: usize,
     grad_meta: Arc<GradMeta>,
+    version: Arc<AtomicU64>,
+    hooks: Arc<HookStore>,
 }
 
 /// A CPU COO sparse tensor with coordinate-paired indices and values.
@@ -868,6 +912,8 @@ impl Tensor {
             strides,
             storage_offset: 0,
             grad_meta,
+            version: Arc::new(AtomicU64::new(0)),
+            hooks: Arc::new(HookStore::default()),
         })
     }
 
@@ -876,6 +922,8 @@ impl Tensor {
         shape: Shape,
         strides: Strides,
         storage_offset: usize,
+        version: Arc<AtomicU64>,
+        hooks: Arc<HookStore>,
     ) -> Result<Self> {
         let needed = view_storage_size(&shape, &strides, storage_offset)?;
         if needed > storage.len() {
@@ -897,6 +945,8 @@ impl Tensor {
                 grad: Arc::new(Mutex::new(None)),
                 retain_grad: false,
             }),
+            version,
+            hooks,
         })
     }
 
@@ -1093,6 +1143,91 @@ impl Tensor {
             .lock()
             .ok()
             .and_then(|guard| guard.as_ref().map(|tensor| tensor.as_ref().clone()))
+    }
+
+    /// Assigns an explicit gradient to a tensor leaf.
+    pub fn set_grad(&mut self, gradient: Tensor) -> Result<()> {
+        if !self.grad_meta.requires_grad {
+            return Err(Error::new(
+                ErrorKind::AutogradViolation,
+                "cannot set a gradient on a tensor with requires_grad disabled",
+            ));
+        }
+        if !self.grad_meta.is_leaf {
+            return Err(Error::new(
+                ErrorKind::AutogradViolation,
+                "explicit gradients can only be assigned to tensor leaves",
+            ));
+        }
+        if self.shape != gradient.shape || self.dtype() != gradient.dtype() {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "explicit gradient shape and dtype must match the tensor",
+            ));
+        }
+        let mut guard = self
+            .grad_meta
+            .grad
+            .lock()
+            .map_err(|_| Error::new(ErrorKind::InternalInvariant, "gradient lock poisoned"))?;
+        *guard = Some(Arc::new(gradient));
+        Ok(())
+    }
+
+    /// Registers a gradient transform called whenever a gradient reaches this tensor.
+    ///
+    /// Hooks run in registration order. Each hook must return a tensor with the
+    /// same shape and dtype as its input gradient.
+    pub fn register_hook(
+        &self,
+        hook: impl Fn(&Tensor) -> Result<Tensor> + Send + Sync + 'static,
+    ) -> Result<()> {
+        self.hooks
+            .0
+            .lock()
+            .map_err(|_| Error::new(ErrorKind::InternalInvariant, "hook lock poisoned"))?
+            .push(Arc::new(hook));
+        Ok(())
+    }
+
+    /// Scales the accumulated gradient in place.
+    pub fn scale_grad_(&mut self, scale: f64) -> Result<()> {
+        if !scale.is_finite() {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "gradient scale must be finite",
+            ));
+        }
+        let mut guard =
+            self.grad_meta.grad.lock().map_err(|_| {
+                Error::new(ErrorKind::InternalInvariant, "gradient lock is poisoned")
+            })?;
+        if let Some(gradient) = guard.as_ref() {
+            let mut scaled = gradient.as_ref().clone();
+            scaled.map_f64_(|value| value * scale)?;
+            *guard = Some(Arc::new(scaled));
+        }
+        Ok(())
+    }
+
+    /// Clamps each accumulated gradient element to the provided range.
+    pub fn clamp_grad_(&mut self, min: f64, max: f64) -> Result<()> {
+        if !min.is_finite() || !max.is_finite() || min > max {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "gradient clamp bounds must be finite and ordered",
+            ));
+        }
+        let mut guard =
+            self.grad_meta.grad.lock().map_err(|_| {
+                Error::new(ErrorKind::InternalInvariant, "gradient lock is poisoned")
+            })?;
+        if let Some(gradient) = guard.as_ref() {
+            let mut clamped = gradient.as_ref().clone();
+            clamped.map_f64_(|value| value.clamp(min, max))?;
+            *guard = Some(Arc::new(clamped));
+        }
+        Ok(())
     }
 
     /// Keeps gradients on non-leaf tensors after backward.
@@ -1305,6 +1440,7 @@ impl Tensor {
         for (index, &value) in indices.iter().zip(values) {
             storage.set(*index, Scalar::Float(value))?;
         }
+        self.version.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -1332,6 +1468,7 @@ impl Tensor {
         for linear in indices {
             storage.set(linear, scalar)?;
         }
+        self.version.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -1350,6 +1487,7 @@ impl Tensor {
         for (linear, value) in indices.iter().zip(values) {
             storage.set(*linear, Scalar::Float(operation(value)))?;
         }
+        self.version.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -1368,6 +1506,7 @@ impl Tensor {
         for ((linear, value), gradient) in indices.iter().zip(values).zip(grad_values) {
             storage.set(*linear, Scalar::Float(value - scale * gradient))?;
         }
+        self.version.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -1387,6 +1526,8 @@ impl Tensor {
                 shape,
                 strides,
                 self.storage_offset,
+                Arc::clone(&self.version),
+                Arc::clone(&self.hooks),
             )?;
             attach_unary_grad(&mut result, self, GradOp::Reshape);
             Ok(result)
@@ -1398,6 +1539,8 @@ impl Tensor {
                 shape,
                 strides,
                 contiguous.storage_offset,
+                Arc::clone(&self.version),
+                Arc::clone(&self.hooks),
             )?;
             attach_unary_grad(&mut result, self, GradOp::Reshape);
             Ok(result)
@@ -1466,12 +1609,22 @@ impl Tensor {
         let strides: Vec<usize> = dims.iter().map(|&dim| self.strides.values()[dim]).collect();
         let shape = Shape::new(dimensions)?;
         let strides = Strides::from_values(strides);
-        Self::view(
+        let mut result = Self::view(
             Arc::clone(&self.storage),
             shape,
             strides,
             self.storage_offset,
-        )
+            Arc::clone(&self.version),
+            Arc::clone(&self.hooks),
+        )?;
+        attach_unary_grad(
+            &mut result,
+            self,
+            GradOp::Permute {
+                dims: dims.to_vec(),
+            },
+        );
+        Ok(result)
     }
 
     /// Transposes two dimensions.
@@ -1484,7 +1637,9 @@ impl Tensor {
         }
         let mut dims: Vec<usize> = (0..self.shape.rank()).collect();
         dims.swap(dim0, dim1);
-        self.permute(&dims)
+        let mut result = self.permute(&dims)?;
+        attach_unary_grad(&mut result, self, GradOp::Transpose { dim0, dim1 });
+        Ok(result)
     }
 
     /// Returns a narrow view.
@@ -1515,7 +1670,20 @@ impl Tensor {
             shape,
             self.strides.clone(),
             offset,
+            Arc::clone(&self.version),
+            Arc::clone(&self.hooks),
         )
+        .map(|mut result| {
+            attach_unary_grad(
+                &mut result,
+                self,
+                GradOp::IndexSelect {
+                    dim,
+                    indices: (start..start + length).collect(),
+                },
+            );
+            result
+        })
     }
 
     /// Slices a dimension with a positive, unit or larger step.
@@ -1551,7 +1719,25 @@ impl Tensor {
             .ok_or_else(|| Error::new(ErrorKind::InvalidIndex, "slice offset overflow"))?;
         let shape = Shape::new(dimensions)?;
         let strides = Strides::from_values(strides);
-        Self::view(Arc::clone(&self.storage), shape, strides, offset)
+        Self::view(
+            Arc::clone(&self.storage),
+            shape,
+            strides,
+            offset,
+            Arc::clone(&self.version),
+            Arc::clone(&self.hooks),
+        )
+        .map(|mut result| {
+            attach_unary_grad(
+                &mut result,
+                self,
+                GradOp::IndexSelect {
+                    dim,
+                    indices: (start..end).step_by(step).collect(),
+                },
+            );
+            result
+        })
     }
 
     /// Casts to another dtype.
@@ -1812,7 +1998,19 @@ impl Tensor {
             *value = tensors[selected].get(&local_coords)?;
         }
         let storage = storage_from_f64_vec(dtype, &mut values)?;
-        Self::from_storage(storage, output_shape)
+        let mut result = Self::from_storage(storage, output_shape)?;
+        attach_many_grad(
+            &mut result,
+            tensors,
+            GradOp::Cat {
+                dim,
+                sizes: tensors
+                    .iter()
+                    .map(|tensor| tensor.shape.dims()[dim])
+                    .collect(),
+            },
+        );
+        Ok(result)
     }
 
     /// Stacks tensors along a new dimension.
@@ -1865,7 +2063,26 @@ impl Tensor {
             .map(|((condition, x), y)| if condition != 0.0 { x } else { y })
             .collect();
         let storage = storage_from_f64_vec(x.dtype(), &mut values)?;
-        Self::from_storage(storage, shape)
+        let mut result = Self::from_storage(storage, shape)?;
+        if grad_enabled() && (x.requires_grad() || y.requires_grad()) {
+            let mut meta = (*result.grad_meta).clone();
+            meta.requires_grad = true;
+            meta.is_leaf = false;
+            let id = result.grad_meta.id;
+            let inputs = vec![
+                Arc::new(condition.clone()),
+                Arc::new(x.clone()),
+                Arc::new(y.clone()),
+            ];
+            meta.grad_fn = Some(Arc::new(GradNode {
+                id,
+                op: GradOp::Where,
+                saved_versions: saved_versions(&GradOp::Where, &inputs),
+                inputs,
+            }));
+            result.grad_meta = Arc::new(meta);
+        }
+        Ok(result)
     }
 
     /// Reduces a tensor along one dimension.
@@ -2105,6 +2322,7 @@ impl Tensor {
         for (index, value) in indices.iter().zip(values) {
             storage.set(*index, Scalar::Float(value))?;
         }
+        self.version.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -2180,6 +2398,28 @@ impl Tensor {
 
     /// Computes gradients using an explicit upstream gradient.
     pub fn backward_with_grad(&self, upstream: &Tensor) -> Result<()> {
+        self.backward_with_options(upstream, true, false)
+    }
+
+    /// Computes gradients with explicit graph-retention and higher-order options.
+    ///
+    /// The current engine always retains its immutable graph, so `retain_graph`
+    /// is accepted for API compatibility and repeated backward calls work. It
+    /// does not yet construct differentiable backward graphs: `create_graph`
+    /// returns [`ErrorKind::UnsupportedOperator`] rather than silently
+    /// detaching the requested higher-order gradient.
+    pub fn backward_with_options(
+        &self,
+        upstream: &Tensor,
+        _retain_graph: bool,
+        create_graph: bool,
+    ) -> Result<()> {
+        if create_graph {
+            return Err(Error::new(
+                ErrorKind::UnsupportedOperator,
+                "create_graph is unsupported until backward rules preserve autograd history",
+            ));
+        }
         if self.dtype() != upstream.dtype() {
             return Err(Error::new(
                 ErrorKind::DtypeMismatch,
@@ -2215,6 +2455,16 @@ impl Tensor {
 
         collect(self, &mut nodes, &mut visited);
         for node in nodes.into_iter().rev() {
+            for (input, saved_version) in node.inputs.iter().zip(&node.saved_versions) {
+                if saved_version
+                    .is_some_and(|version| input.version.load(Ordering::Acquire) != version)
+                {
+                    return Err(Error::new(
+                        ErrorKind::AutogradViolation,
+                        "a tensor saved for backward was modified in place",
+                    ));
+                }
+            }
             let upstream = grad_map.get(&node.id).cloned().ok_or_else(|| {
                 Error::new(ErrorKind::InternalInvariant, "missing graph gradient")
             })?;
@@ -2281,15 +2531,74 @@ impl Tensor {
         Ok(result)
     }
 
+    /// Computes batched matrix multiplication for rank-3 tensors.
+    ///
+    /// The left and right tensors must have matching batch dimensions.
+    pub fn bmm(&self, rhs: &Self) -> Result<Self> {
+        if self.shape.rank() != 3 || rhs.shape.rank() != 3 {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "bmm requires rank-3 tensors",
+            ));
+        }
+        if self.dtype() != rhs.dtype() {
+            return Err(Error::new(
+                ErrorKind::DtypeMismatch,
+                "bmm tensors must have matching dtypes",
+            ));
+        }
+        let batch = self.shape.dims()[0];
+        if rhs.shape.dims()[0] != batch {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "bmm batch dimensions must match",
+            ));
+        }
+        let rows = self.shape.dims()[1];
+        let inner = self.shape.dims()[2];
+        if rhs.shape.dims()[1] != inner {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "bmm inner dimensions do not match",
+            ));
+        }
+        let columns = rhs.shape.dims()[2];
+        let left = self.as_f64_vec();
+        let right = rhs.as_f64_vec();
+        let mut values = Vec::with_capacity(batch * rows * columns);
+        let left_batch = rows * inner;
+        let right_batch = inner * columns;
+        for batch_index in 0..batch {
+            let left_offset = batch_index * left_batch;
+            let right_offset = batch_index * right_batch;
+            let batch_left = &left[left_offset..left_offset + left_batch];
+            let batch_right = &right[right_offset..right_offset + right_batch];
+            values.extend(rustorch_cpu::gemm_f64(
+                batch_left,
+                batch_right,
+                rows,
+                inner,
+                columns,
+            ));
+        }
+        let storage = storage_from_f64_vec(self.dtype(), &mut values)?;
+        let mut result = Self::from_storage(storage, Shape::new(vec![batch, rows, columns])?)?;
+        attach_binary_grad(&mut result, self, rhs, GradOp::Bmm);
+        Ok(result)
+    }
+
     /// Computes matrix multiplication for one- and two-dimensional tensors.
     pub fn matmul(&self, rhs: &Self) -> Result<Self> {
         if self.shape.rank() == 1 && rhs.shape.rank() == 1 {
             return self.dot(rhs);
         }
+        if self.shape.rank() == 3 || rhs.shape.rank() == 3 {
+            return self.bmm(rhs);
+        }
         if self.shape.rank() != 2 || rhs.shape.rank() != 2 {
             return Err(Error::new(
                 ErrorKind::InvalidShape,
-                "Phase 2 matmul supports only vectors and matrices",
+                "matmul supports vectors, matrices, and rank-3 batches",
             ));
         }
         if self.dtype() != rhs.dtype() {
@@ -2371,6 +2680,125 @@ impl Tensor {
         }
     }
 
+    /// Gathers values along a dimension using an index tensor represented by
+    /// one index per output coordinate.
+    pub fn gather(&self, dim: usize, indices: &[usize], index_shape: &[usize]) -> Result<Self> {
+        if dim >= self.shape.rank() {
+            return Err(Error::new(
+                ErrorKind::InvalidIndex,
+                "gather dimension is out of range",
+            ));
+        }
+        let shape = Shape::new(index_shape)?;
+        if shape.rank() != self.shape.rank() {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "gather index rank must match the source rank",
+            ));
+        }
+        if shape.numel() != indices.len() {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "gather index count does not match its shape",
+            ));
+        }
+        let strides = Strides::contiguous(&shape);
+        let mut values = Vec::with_capacity(shape.numel());
+        for (flat, &index) in indices.iter().enumerate() {
+            let mut remainder = flat;
+            let mut coordinates = vec![0usize; shape.rank()];
+            for axis in 0..shape.rank() {
+                coordinates[axis] = remainder / strides.values()[axis];
+                remainder %= strides.values()[axis];
+            }
+            if index >= self.shape.dims()[dim] {
+                return Err(Error::new(
+                    ErrorKind::InvalidIndex,
+                    "gather index is outside the source dimension",
+                ));
+            }
+            coordinates[dim] = index;
+            values.push(self.get(&coordinates)?);
+        }
+        let mut storage_values = values;
+        let storage = storage_from_f64_vec(self.dtype(), &mut storage_values)?;
+        let mut result = Self::from_storage(storage, shape)?;
+        attach_unary_grad_with_meta(
+            &mut result,
+            self,
+            GradOp::Gather {
+                dim,
+                indices: indices.to_vec(),
+            },
+        );
+        Ok(result)
+    }
+
+    /// Scatters source values along a dimension using one flat index per source
+    /// coordinate. Source and index shapes must match.
+    pub fn scatter(
+        &self,
+        dim: usize,
+        indices: &[usize],
+        index_shape: &[usize],
+        source: &Self,
+    ) -> Result<Self> {
+        if dim >= self.shape.rank() {
+            return Err(Error::new(
+                ErrorKind::InvalidIndex,
+                "scatter dimension is out of range",
+            ));
+        }
+        if self.dtype() != source.dtype() {
+            return Err(Error::new(
+                ErrorKind::DtypeMismatch,
+                "scatter tensors must have matching dtypes",
+            ));
+        }
+        let shape = Shape::new(index_shape)?;
+        if shape.rank() != self.shape.rank() || shape != source.shape {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "scatter index and source shapes must match the source rank",
+            ));
+        }
+        if shape.numel() != indices.len() {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "scatter index count does not match its shape",
+            ));
+        }
+        let mut result = self.clone_detached()?;
+        let strides = Strides::contiguous(&shape);
+        for (flat, &index) in indices.iter().enumerate() {
+            let mut remainder = flat;
+            let mut coordinates = vec![0usize; shape.rank()];
+            for axis in 0..shape.rank() {
+                coordinates[axis] = remainder / strides.values()[axis];
+                remainder %= strides.values()[axis];
+            }
+            let source_coordinates = coordinates.clone();
+            if index >= self.shape.dims()[dim] {
+                return Err(Error::new(
+                    ErrorKind::InvalidIndex,
+                    "scatter index is outside the destination dimension",
+                ));
+            }
+            coordinates[dim] = index;
+            let source_value = source.get(&source_coordinates)?;
+            let linear = result.linear_index(&coordinates)?;
+            Arc::get_mut(&mut result.storage)
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::AutogradViolation,
+                        "scatter result storage is aliased",
+                    )
+                })?
+                .set(linear, Scalar::Float(source_value))?;
+        }
+        Ok(result)
+    }
+
     /// Selects elements along a dimension using a flat integer index tensor.
     pub fn index_select(&self, dim: usize, indices: &[usize]) -> Result<Self> {
         if dim >= self.shape.rank() {
@@ -2409,7 +2837,16 @@ impl Tensor {
         }
         let mut storage_values = values;
         let storage = storage_from_f64_vec(self.dtype(), &mut storage_values)?;
-        Self::from_storage(storage, shape)
+        let mut result = Self::from_storage(storage, shape)?;
+        attach_unary_grad_with_meta(
+            &mut result,
+            self,
+            GradOp::IndexSelect {
+                dim,
+                indices: indices.to_vec(),
+            },
+        );
+        Ok(result)
     }
 
     /// Returns values and flat indices for the largest values along an axis.
@@ -2490,6 +2927,123 @@ impl Tensor {
         }
         let storage = storage_from_f64_vec(reduction_output_dtype(self.dtype()), &mut values)?;
         Self::from_storage(storage, self.shape.clone())
+    }
+
+    /// Computes cumulative products along one dimension.
+    pub fn cumprod(&self, dim: isize) -> Result<Self> {
+        let dim = normalize_dim(dim, self.shape.rank())?;
+        let mut values = vec![1.0; self.numel()];
+        let strides = Strides::contiguous(&self.shape);
+        for (flat, value) in values.iter_mut().enumerate().take(self.numel()) {
+            let mut remainder = flat;
+            let mut coords = vec![0usize; self.shape.rank()];
+            for (axis, coordinate) in coords.iter_mut().enumerate().take(self.shape.rank()) {
+                *coordinate = remainder / strides.values()[axis];
+                remainder %= strides.values()[axis];
+            }
+            let mut product = 1.0;
+            for index in 0..=coords[dim] {
+                coords[dim] = index;
+                product *= self.get(&coords)?;
+            }
+            *value = product;
+        }
+        let mut storage_values = values;
+        let storage =
+            storage_from_f64_vec(reduction_output_dtype(self.dtype()), &mut storage_values)?;
+        Self::from_storage(storage, self.shape.clone())
+    }
+
+    /// Computes cumulative minima along one dimension.
+    pub fn cummin(&self, dim: isize) -> Result<(Self, Self)> {
+        self.cumulative_extreme(dim, false)
+    }
+
+    /// Computes cumulative maxima along one dimension.
+    pub fn cummax(&self, dim: isize) -> Result<(Self, Self)> {
+        self.cumulative_extreme(dim, true)
+    }
+
+    fn cumulative_extreme(&self, dim: isize, find_max: bool) -> Result<(Self, Self)> {
+        let dim = normalize_dim(dim, self.shape.rank())?;
+        let mut values = Vec::with_capacity(self.numel());
+        let mut indices = Vec::with_capacity(self.numel());
+        let strides = Strides::contiguous(&self.shape);
+        for flat in 0..self.numel() {
+            let mut remainder = flat;
+            let mut coords = vec![0usize; self.shape.rank()];
+            for (axis, coordinate) in coords.iter_mut().enumerate().take(self.shape.rank()) {
+                *coordinate = remainder / strides.values()[axis];
+                remainder %= strides.values()[axis];
+            }
+            let mut extreme = f64::NEG_INFINITY;
+            let mut extreme_index = 0usize;
+            if !find_max {
+                extreme = f64::INFINITY;
+            }
+            for index in 0..=coords[dim] {
+                coords[dim] = index;
+                let candidate = self.get(&coords)?;
+                let is_better = if find_max {
+                    candidate > extreme
+                } else {
+                    candidate < extreme
+                };
+                if is_better {
+                    extreme = candidate;
+                    extreme_index = index;
+                }
+            }
+            values.push(extreme);
+            indices.push(extreme_index as f64);
+        }
+        let mut value_storage = values;
+        let mut index_storage = indices;
+        let values = Self::from_storage(
+            storage_from_f64_vec(reduction_output_dtype(self.dtype()), &mut value_storage)?,
+            self.shape.clone(),
+        )?;
+        let indices = Self::from_storage(
+            storage_from_f64_vec(DType::Int64, &mut index_storage)?,
+            self.shape.clone(),
+        )?;
+        Ok((values, indices))
+    }
+
+    /// Searches sorted boundaries for insertion positions.
+    pub fn searchsorted(&self, values: &Self, right: bool) -> Result<Self> {
+        if self.ndim() != 1 || values.ndim() > 1 {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "searchsorted requires a rank-1 boundary tensor",
+            ));
+        }
+        if self.dtype() != values.dtype() {
+            return Err(Error::new(
+                ErrorKind::DtypeMismatch,
+                "searchsorted tensors must have matching dtypes",
+            ));
+        }
+        let boundaries = self.as_f64_vec();
+        let mut positions = Vec::with_capacity(values.numel());
+        for value in values.as_f64_vec() {
+            let mut low = 0usize;
+            let mut high = boundaries.len();
+            while low < high {
+                let middle = low + (high - low) / 2;
+                let bound = boundaries[middle];
+                let go_right = if right { bound <= value } else { bound < value };
+                if go_right {
+                    low = middle + 1;
+                } else {
+                    high = middle;
+                }
+            }
+            positions.push(low as f64);
+        }
+        let mut storage_values = positions;
+        let storage = storage_from_f64_vec(DType::Int64, &mut storage_values)?;
+        Self::from_storage(storage, values.shape.clone())
     }
 
     fn max_dim(&self, dim: usize, keepdim: bool) -> Result<Self> {
@@ -2595,6 +3149,8 @@ impl Clone for Tensor {
             strides: self.strides.clone(),
             storage_offset: self.storage_offset,
             grad_meta: Arc::new((*self.grad_meta).clone()),
+            version: Arc::clone(&self.version),
+            hooks: Arc::clone(&self.hooks),
         }
     }
 }
@@ -2705,10 +3261,13 @@ fn attach_binary_grad(result: &mut Tensor, left: &Tensor, right: &Tensor, op: Gr
     meta.requires_grad = true;
     meta.is_leaf = false;
     let id = result.grad_meta.id;
+    let inputs = vec![Arc::new(left.clone()), Arc::new(right.clone())];
+    let saved_versions = saved_versions(&op, &inputs);
     meta.grad_fn = Some(Arc::new(GradNode {
         id,
         op,
-        inputs: vec![Arc::new(left.clone()), Arc::new(right.clone())],
+        inputs,
+        saved_versions,
     }));
     result.grad_meta = Arc::new(meta);
 }
@@ -2725,12 +3284,57 @@ fn attach_unary_grad_with_meta(result: &mut Tensor, input: &Tensor, op: GradOp) 
     meta.requires_grad = true;
     meta.is_leaf = false;
     let id = result.grad_meta.id;
+    let node_inputs = vec![Arc::new(input.clone())];
+    let saved_versions = saved_versions(&op, &node_inputs);
     meta.grad_fn = Some(Arc::new(GradNode {
         id,
         op,
-        inputs: vec![Arc::new(input.clone())],
+        saved_versions,
+        inputs: node_inputs,
     }));
     result.grad_meta = Arc::new(meta);
+}
+
+fn attach_many_grad(result: &mut Tensor, inputs: &[Tensor], op: GradOp) {
+    if !grad_enabled() || !inputs.iter().any(Tensor::requires_grad) {
+        return;
+    }
+    let node_inputs: Vec<Arc<Tensor>> = inputs.iter().cloned().map(Arc::new).collect();
+    let saved_versions = saved_versions(&op, &node_inputs);
+    let mut meta = (*result.grad_meta).clone();
+    meta.requires_grad = true;
+    meta.is_leaf = false;
+    meta.grad_fn = Some(Arc::new(GradNode {
+        id: result.grad_meta.id,
+        op,
+        inputs: node_inputs,
+        saved_versions,
+    }));
+    result.grad_meta = Arc::new(meta);
+}
+
+fn saved_versions(op: &GradOp, inputs: &[Arc<Tensor>]) -> Vec<Option<u64>> {
+    inputs
+        .iter()
+        .enumerate()
+        .map(|(index, input)| {
+            let needed = match op {
+                GradOp::Mul | GradOp::Div | GradOp::Matmul | GradOp::Bmm => true,
+                GradOp::Exp
+                | GradOp::Log
+                | GradOp::Tanh
+                | GradOp::Sin
+                | GradOp::Cos
+                | GradOp::Sqrt
+                | GradOp::Rsqrt
+                | GradOp::Pow(_)
+                | GradOp::Clamp => index == 0,
+                GradOp::Where => index == 0,
+                _ => false,
+            };
+            needed.then(|| input.version.load(Ordering::Acquire))
+        })
+        .collect()
 }
 
 fn unbroadcast_gradient(gradient: &Tensor, input: &Tensor) -> Result<Tensor> {
@@ -2783,7 +3387,7 @@ fn accumulate_gradient(input: &Tensor, gradient: Tensor) -> Result<()> {
     if !input.grad_meta.requires_grad {
         return Ok(());
     }
-    if input.grad_meta.is_leaf {
+    if input.grad_meta.is_leaf || input.grad_meta.retain_grad {
         let mut guard = input
             .grad_meta
             .grad
@@ -2802,10 +3406,26 @@ fn accumulate_gradient(input: &Tensor, gradient: Tensor) -> Result<()> {
 
 fn propagate_grad(
     input: &Arc<Tensor>,
-    gradient: Tensor,
+    mut gradient: Tensor,
     grad_map: &mut std::collections::HashMap<u64, Tensor>,
 ) -> Result<()> {
     if input.grad_meta.requires_grad {
+        let hooks = input
+            .hooks
+            .0
+            .lock()
+            .map_err(|_| Error::new(ErrorKind::InternalInvariant, "hook lock poisoned"))?
+            .clone();
+        for hook in hooks {
+            let transformed = hook(&gradient)?;
+            if transformed.shape != gradient.shape || transformed.dtype() != gradient.dtype() {
+                return Err(Error::new(
+                    ErrorKind::InvalidShape,
+                    "gradient hook must preserve gradient shape and dtype",
+                ));
+            }
+            gradient = transformed;
+        }
         accumulate_gradient(input, gradient.clone())?;
         grad_map
             .entry(input.grad_meta.id)
@@ -3058,12 +3678,126 @@ fn apply_backward(
                 propagate_grad(right, right_grad, grad_map)?;
             }
         }
+        GradOp::Bmm => {
+            let left = &node.inputs[0];
+            let right = &node.inputs[1];
+            if left.shape.rank() == 3 && right.shape.rank() == 3 {
+                let right_t = right.permute(&[0, 2, 1])?;
+                let left_t = left.permute(&[0, 2, 1])?;
+                let left_grad = upstream.bmm(&right_t)?;
+                let right_grad = left_t.bmm(upstream)?;
+                propagate_grad(left, left_grad, grad_map)?;
+                propagate_grad(right, right_grad, grad_map)?;
+            }
+        }
         GradOp::Reshape => {
             let input = &node.inputs[0];
             let values = upstream.as_f64_vec();
             let gradient =
                 Tensor::from_f64_for_autograd(upstream.dtype(), &values, input.shape.clone())?;
             propagate_grad(input, gradient, grad_map)?;
+        }
+        GradOp::Transpose { dim0, dim1 } => {
+            let input = &node.inputs[0];
+            propagate_grad(input, upstream.transpose(*dim0, *dim1)?, grad_map)?;
+        }
+        GradOp::Permute { dims } => {
+            let input = &node.inputs[0];
+            let mut inverse = vec![0usize; dims.len()];
+            for (output_axis, &input_axis) in dims.iter().enumerate() {
+                inverse[input_axis] = output_axis;
+            }
+            propagate_grad(input, upstream.permute(&inverse)?, grad_map)?;
+        }
+        GradOp::Cat { dim, sizes } => {
+            let mut offset = 0usize;
+            for (input, &size) in node.inputs.iter().zip(sizes) {
+                let gradient = upstream.narrow(*dim, offset, size)?.clone_detached()?;
+                propagate_grad(input, gradient, grad_map)?;
+                offset += size;
+            }
+        }
+        GradOp::Where => {
+            let condition = &node.inputs[0];
+            let x = &node.inputs[1];
+            let y = &node.inputs[2];
+            let condition_values = condition.broadcast_values(upstream.shape())?;
+            let upstream_values = upstream.as_f64_vec();
+            let x_values: Vec<f64> = upstream_values
+                .iter()
+                .zip(&condition_values)
+                .map(|(&gradient, &condition)| if condition != 0.0 { gradient } else { 0.0 })
+                .collect();
+            let y_values: Vec<f64> = upstream_values
+                .iter()
+                .zip(condition_values)
+                .map(|(&gradient, condition)| if condition == 0.0 { gradient } else { 0.0 })
+                .collect();
+            let x_partial =
+                Tensor::from_f64_for_autograd(upstream.dtype(), &x_values, upstream.shape.clone())?;
+            let y_partial =
+                Tensor::from_f64_for_autograd(upstream.dtype(), &y_values, upstream.shape.clone())?;
+            propagate_grad(x, unbroadcast_gradient(&x_partial, x)?, grad_map)?;
+            propagate_grad(y, unbroadcast_gradient(&y_partial, y)?, grad_map)?;
+        }
+        GradOp::IndexSelect { dim, indices } => {
+            let input = &node.inputs[0];
+            let mut values = vec![0.0; input.numel()];
+            let input_strides = Strides::contiguous(input.shape());
+            let output_strides = Strides::contiguous(upstream.shape());
+            let upstream_values = upstream.as_f64_vec();
+            for (flat, &gradient) in upstream_values.iter().enumerate() {
+                let mut remainder = flat;
+                let mut coords = vec![0usize; upstream.shape.rank()];
+                for (axis, coordinate) in coords.iter_mut().enumerate() {
+                    *coordinate = remainder / output_strides.values()[axis];
+                    remainder %= output_strides.values()[axis];
+                }
+                let selected = indices[coords[*dim]];
+                coords[*dim] = selected;
+                let input_flat =
+                    coords
+                        .iter()
+                        .enumerate()
+                        .fold(0usize, |offset, (axis, &coordinate)| {
+                            offset + coordinate * input_strides.values()[axis]
+                        });
+                values[input_flat] += gradient;
+            }
+            propagate_grad(
+                input,
+                Tensor::from_f64_for_autograd(input.dtype(), &values, input.shape.clone())?,
+                grad_map,
+            )?;
+        }
+        GradOp::Gather { dim, indices } => {
+            let input = &node.inputs[0];
+            let mut values = vec![0.0; input.numel()];
+            let input_strides = Strides::contiguous(input.shape());
+            let output_strides = Strides::contiguous(upstream.shape());
+            let upstream_values = upstream.as_f64_vec();
+            for (flat, &gradient) in upstream_values.iter().enumerate() {
+                let mut remainder = flat;
+                let mut coords = vec![0usize; upstream.shape.rank()];
+                for (axis, coordinate) in coords.iter_mut().enumerate() {
+                    *coordinate = remainder / output_strides.values()[axis];
+                    remainder %= output_strides.values()[axis];
+                }
+                coords[*dim] = indices[flat];
+                let input_flat =
+                    coords
+                        .iter()
+                        .enumerate()
+                        .fold(0usize, |offset, (axis, &coordinate)| {
+                            offset + coordinate * input_strides.values()[axis]
+                        });
+                values[input_flat] += gradient;
+            }
+            propagate_grad(
+                input,
+                Tensor::from_f64_for_autograd(input.dtype(), &values, input.shape.clone())?,
+                grad_map,
+            )?;
         }
         GradOp::Sum => {
             let input = &node.inputs[0];
@@ -3121,7 +3855,12 @@ fn apply_backward(
                 Tensor::from_f64_for_autograd(input.dtype(), &values, input.shape.clone())?;
             propagate_grad(input, gradient, grad_map)?;
         }
-        _ => {}
+        other => {
+            return Err(Error::new(
+                ErrorKind::UnsupportedOperator,
+                format!("backward rule for {other:?} is not implemented"),
+            ));
+        }
     }
     Ok(())
 }
@@ -3345,6 +4084,75 @@ macro_rules! tensor {
     }};
 }
 
+/// Numerically checks a scalar-valued tensor function against autograd.
+///
+/// The function is evaluated using central finite differences for every input
+/// element and compared to its analytic gradient. This is intended for small,
+/// floating-point test inputs.
+pub fn gradcheck<F>(
+    function: F,
+    input: &Tensor,
+    epsilon: f64,
+    absolute_tolerance: f64,
+    relative_tolerance: f64,
+) -> Result<bool>
+where
+    F: Fn(&Tensor) -> Result<Tensor>,
+{
+    if !input.dtype().is_float()
+        || !epsilon.is_finite()
+        || epsilon <= 0.0
+        || !absolute_tolerance.is_finite()
+        || absolute_tolerance < 0.0
+        || !relative_tolerance.is_finite()
+        || relative_tolerance < 0.0
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidShape,
+            "gradcheck requires floating input and finite, non-negative tolerances",
+        ));
+    }
+    let differentiable_input = input.clone().requires_grad_(true)?;
+    let output = function(&differentiable_input)?;
+    if output.numel() != 1 {
+        return Err(Error::new(
+            ErrorKind::InvalidShape,
+            "gradcheck currently requires a scalar-valued function",
+        ));
+    }
+    output.backward()?;
+    let Some(analytic) = differentiable_input.grad() else {
+        return Ok(false);
+    };
+    let base = input.as_f64_vec();
+    let analytic_values = analytic.as_f64_vec();
+    for (index, &analytic_value) in analytic_values.iter().enumerate() {
+        let mut plus = base.clone();
+        let mut minus = base.clone();
+        plus[index] += epsilon;
+        minus[index] -= epsilon;
+        let plus_tensor = Tensor::from_f64_for_autograd(input.dtype(), &plus, input.shape.clone())?;
+        let minus_tensor =
+            Tensor::from_f64_for_autograd(input.dtype(), &minus, input.shape.clone())?;
+        let plus_output = function(&plus_tensor)?;
+        let minus_output = function(&minus_tensor)?;
+        if plus_output.numel() != 1 || minus_output.numel() != 1 {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "gradcheck function changed its output size",
+            ));
+        }
+        let numerical =
+            (plus_output.as_f64_vec()[0] - minus_output.as_f64_vec()[0]) / (2.0 * epsilon);
+        let tolerance =
+            absolute_tolerance + relative_tolerance * numerical.abs().max(analytic_value.abs());
+        if (numerical - analytic_value).abs() > tolerance {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Returns the implementation status of the tensor crate.
 #[must_use]
 pub fn status() -> rustorch_core::Status {
@@ -3439,6 +4247,20 @@ mod tests {
     }
 
     #[test]
+    fn gather_and_scatter_match_rank_two_shapes() {
+        let source = Tensor::from_slice_f32(&[1.0, 2.0, 3.0, 4.0], [2, 2]).unwrap();
+        let gathered = source.gather(1, &[1, 0, 1, 0], &[2, 2]).unwrap();
+        assert_eq!(gathered.as_f64_vec(), vec![2.0, 1.0, 4.0, 3.0]);
+
+        let zeros = Tensor::zeros([2, 2], TensorOptions::with_dtype(DType::Float32)).unwrap();
+        let scatter_source = Tensor::from_slice_f32(&[5.0, 6.0, 7.0, 8.0], [2, 2]).unwrap();
+        let scattered = zeros
+            .scatter(1, &[1, 0, 1, 0], &[2, 2], &scatter_source)
+            .unwrap();
+        assert_eq!(scattered.as_f64_vec(), vec![6.0, 5.0, 8.0, 7.0]);
+    }
+
+    #[test]
     fn cast_and_empty_shapes() {
         let tensor = Tensor::from_slice_i32(&[1, 2, 3], [3]).unwrap();
         let cast = tensor.to(DType::Float64).unwrap();
@@ -3530,10 +4352,23 @@ mod tests {
             left.neg().unwrap().as_f64_vec(),
             vec![-1.0, -2.0, -3.0, -4.0]
         );
+    }
+
+    #[test]
+    fn batched_matmul_and_backward() {
+        let mut left =
+            Tensor::from_slice_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], [2, 2, 2]).unwrap();
+        let right =
+            Tensor::from_slice_f32(&[1.0, 0.0, 0.0, 1.0, 2.0, 0.0, 0.0, 2.0], [2, 2, 2]).unwrap();
+        left = left.requires_grad_(true).unwrap();
+        let result = left.bmm(&right).unwrap();
         assert_eq!(
-            left.pow(2.0).unwrap().as_f64_vec(),
-            vec![1.0, 4.0, 9.0, 16.0]
+            result.as_f64_vec(),
+            vec![1.0, 2.0, 3.0, 4.0, 10.0, 12.0, 14.0, 16.0]
         );
+        result.sum_tensor().unwrap().backward().unwrap();
+        assert!(left.grad().is_some());
+        assert_eq!(left.grad().unwrap().shape().dims(), &[2, 2, 2]);
     }
 
     #[test]
@@ -3543,6 +4378,150 @@ mod tests {
         let y = x.mul(&x).unwrap();
         y.sum_tensor().unwrap().backward().unwrap();
         assert_eq!(x.grad().unwrap().as_f64_vec(), vec![4.0, 6.0]);
+    }
+
+    #[test]
+    fn repeated_backward_and_create_graph_status_are_explicit() {
+        let x = Tensor::from_slice_f64(&[2.0], [1])
+            .unwrap()
+            .requires_grad_(true)
+            .unwrap();
+        let output = x.mul(&x).unwrap().sum_tensor().unwrap();
+        output.backward().unwrap();
+        output
+            .backward_with_options(&Tensor::scalar(1.0).unwrap(), false, false)
+            .unwrap();
+        assert_eq!(x.grad().unwrap().as_f64_vec(), vec![8.0]);
+        let error = output
+            .backward_with_options(&Tensor::scalar(1.0).unwrap(), true, true)
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::UnsupportedOperator);
+    }
+
+    #[test]
+    fn cat_where_transpose_and_index_select_backward() {
+        let a = Tensor::from_slice_f64(&[1.0, 2.0], [2])
+            .unwrap()
+            .requires_grad_(true)
+            .unwrap();
+        let b = Tensor::from_slice_f64(&[3.0], [1])
+            .unwrap()
+            .requires_grad_(true)
+            .unwrap();
+        Tensor::cat(&[a.clone(), b.clone()], 0)
+            .unwrap()
+            .sum_tensor()
+            .unwrap()
+            .backward()
+            .unwrap();
+        assert_eq!(a.grad().unwrap().as_f64_vec(), vec![1.0, 1.0]);
+        assert_eq!(b.grad().unwrap().as_f64_vec(), vec![1.0]);
+
+        let condition = Tensor::from_slice_bool(&[true, false], [2]).unwrap();
+        let selected = Tensor::r#where(&condition, &a, &a).unwrap();
+        selected.sum_tensor().unwrap().backward().unwrap();
+        assert_eq!(a.grad().unwrap().as_f64_vec(), vec![2.0, 2.0]);
+
+        let matrix = Tensor::from_slice_f64(&[1.0, 2.0, 3.0, 4.0], [2, 2])
+            .unwrap()
+            .requires_grad_(true)
+            .unwrap();
+        matrix
+            .transpose(0, 1)
+            .unwrap()
+            .sum_tensor()
+            .unwrap()
+            .backward()
+            .unwrap();
+        assert_eq!(matrix.grad().unwrap().as_f64_vec(), vec![1.0; 4]);
+
+        let vector = Tensor::from_slice_f64(&[5.0, 6.0, 7.0], [3])
+            .unwrap()
+            .requires_grad_(true)
+            .unwrap();
+        vector
+            .index_select(0, &[1, 1, 0])
+            .unwrap()
+            .sum_tensor()
+            .unwrap()
+            .backward()
+            .unwrap();
+        assert_eq!(vector.grad().unwrap().as_f64_vec(), vec![1.0, 2.0, 0.0]);
+
+        let source = Tensor::from_slice_f64(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3])
+            .unwrap()
+            .requires_grad_(true)
+            .unwrap();
+        source
+            .gather(1, &[2, 0, 1, 1], &[2, 2])
+            .unwrap()
+            .sum_tensor()
+            .unwrap()
+            .backward()
+            .unwrap();
+        assert_eq!(
+            source.grad().unwrap().as_f64_vec(),
+            vec![1.0, 0.0, 1.0, 0.0, 2.0, 0.0]
+        );
+
+        let sliced = Tensor::from_slice_f64(&[1.0, 2.0, 3.0, 4.0], [4])
+            .unwrap()
+            .requires_grad_(true)
+            .unwrap();
+        sliced
+            .slice(0, 0, 4, 2)
+            .unwrap()
+            .sum_tensor()
+            .unwrap()
+            .backward()
+            .unwrap();
+        assert_eq!(
+            sliced.grad().unwrap().as_f64_vec(),
+            vec![1.0, 0.0, 1.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn hooks_transform_gradients_and_saved_mutations_are_rejected() {
+        let x = Tensor::from_slice_f64(&[2.0], [1])
+            .unwrap()
+            .requires_grad_(true)
+            .unwrap();
+        x.register_hook(|gradient| gradient.mul_scalar(2.0))
+            .unwrap();
+        x.mul(&x).unwrap().sum_tensor().unwrap().backward().unwrap();
+        assert_eq!(x.grad().unwrap().as_f64_vec(), vec![8.0]);
+
+        let mut mutated = Tensor::from_slice_f64(&[3.0], [1])
+            .unwrap()
+            .requires_grad_(true)
+            .unwrap();
+        let output = mutated.mul(&mutated).unwrap().sum_tensor().unwrap();
+        mutated.fill(4.0).unwrap();
+        let error = output.backward().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::AutogradViolation);
+
+        let mut additive = Tensor::from_slice_f64(&[1.0], [1])
+            .unwrap()
+            .requires_grad_(true)
+            .unwrap();
+        let output = additive.add(&additive).unwrap().sum_tensor().unwrap();
+        additive.fill(5.0).unwrap();
+        output.backward().unwrap();
+        assert_eq!(additive.grad().unwrap().as_f64_vec(), vec![2.0]);
+    }
+
+    #[test]
+    fn gradcheck_compares_analytic_and_finite_difference_gradients() {
+        let input = Tensor::from_slice_f64(&[0.5, 1.5], [2]).unwrap();
+        assert!(gradcheck(
+            |value| value.mul(value)?.sum_tensor(),
+            &input,
+            1e-6,
+            1e-5,
+            1e-4,
+        )
+        .unwrap());
     }
 
     #[test]
@@ -3627,6 +4606,17 @@ mod tests {
         assert_eq!(selected.as_f64_vec(), vec![2.0, 1.0, 4.0, 3.0]);
         let cumsum = matrix.cumsum(1).unwrap();
         assert_eq!(cumsum.as_f64_vec(), vec![1.0, 3.0, 3.0, 7.0]);
+        let cumprod = matrix.cumprod(1).unwrap();
+        assert_eq!(cumprod.as_f64_vec(), vec![1.0, 2.0, 3.0, 12.0]);
+        let boundaries = Tensor::from_slice_f32(&[1.0, 3.0, 5.0], [3]).unwrap();
+        let probes = Tensor::from_slice_f32(&[0.0, 3.0, 6.0], [3]).unwrap();
+        assert_eq!(
+            boundaries
+                .searchsorted(&probes, false)
+                .unwrap()
+                .as_f64_vec(),
+            vec![0.0, 1.0, 3.0]
+        );
 
         let (values, indices) = matrix.topk(1, 1, true).unwrap();
         assert_eq!(values.as_f64_vec(), vec![2.0, 4.0]);

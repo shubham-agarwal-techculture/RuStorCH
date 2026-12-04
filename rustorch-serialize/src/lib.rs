@@ -6,7 +6,7 @@ use rustorch_core::{DType, Error, ErrorKind, Result, Shape, Status, TensorOption
 use rustorch_tensor::Tensor;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 
 const TENSOR_MAGIC: &[u8; 8] = b"RUSTOR5\0";
@@ -36,8 +36,11 @@ fn push_u64(output: &mut Vec<u8>, value: u64) {
 }
 
 fn take_u16(input: &[u8], offset: &mut usize) -> Result<u16> {
+    let end = offset
+        .checked_add(2)
+        .ok_or_else(|| malformed("offset overflow"))?;
     let bytes: [u8; 2] = input
-        .get(*offset..*offset + 2)
+        .get(*offset..end)
         .ok_or_else(|| malformed("missing u16"))?
         .try_into()
         .map_err(|_| malformed("missing u16"))?;
@@ -46,8 +49,11 @@ fn take_u16(input: &[u8], offset: &mut usize) -> Result<u16> {
 }
 
 fn take_u32(input: &[u8], offset: &mut usize) -> Result<u32> {
+    let end = offset
+        .checked_add(4)
+        .ok_or_else(|| malformed("offset overflow"))?;
     let bytes: [u8; 4] = input
-        .get(*offset..*offset + 4)
+        .get(*offset..end)
         .ok_or_else(|| malformed("missing u32"))?
         .try_into()
         .map_err(|_| malformed("missing u32"))?;
@@ -56,13 +62,57 @@ fn take_u32(input: &[u8], offset: &mut usize) -> Result<u32> {
 }
 
 fn take_u64(input: &[u8], offset: &mut usize) -> Result<u64> {
+    let end = offset
+        .checked_add(8)
+        .ok_or_else(|| malformed("offset overflow"))?;
     let bytes: [u8; 8] = input
-        .get(*offset..*offset + 8)
+        .get(*offset..end)
         .ok_or_else(|| malformed("missing u64"))?
         .try_into()
         .map_err(|_| malformed("missing u64"))?;
     *offset += 8;
     Ok(u64::from_le_bytes(bytes))
+}
+
+fn take_bytes<'a>(input: &'a [u8], offset: &mut usize, length: usize) -> Result<&'a [u8]> {
+    let end = offset
+        .checked_add(length)
+        .ok_or_else(|| malformed("offset overflow"))?;
+    let bytes = input
+        .get(*offset..end)
+        .ok_or_else(|| malformed("truncated format data"))?;
+    *offset = end;
+    Ok(bytes)
+}
+
+fn checked_usize(value: u64, message: &str) -> Result<usize> {
+    usize::try_from(value).map_err(|_| malformed(message))
+}
+
+fn checked_contiguous_strides(shape: &Shape) -> Result<Vec<usize>> {
+    let mut strides = vec![0; shape.dims().len()];
+    let mut stride = 1usize;
+    for (index, &dimension) in shape.dims().iter().enumerate().rev() {
+        strides[index] = stride;
+        stride = stride
+            .checked_mul(dimension)
+            .filter(|value| *value <= MAX_TENSOR_ELEMENTS)
+            .ok_or_else(|| malformed("tensor strides exceed element limit"))?;
+    }
+    Ok(strides)
+}
+
+fn read_limited(path: impl AsRef<Path>) -> Result<Vec<u8>> {
+    let file =
+        fs::File::open(path).map_err(|error| Error::new(ErrorKind::Io, error.to_string()))?;
+    let mut input = Vec::new();
+    file.take(MAX_FORMAT_BYTES as u64 + 1)
+        .read_to_end(&mut input)
+        .map_err(|error| Error::new(ErrorKind::Io, error.to_string()))?;
+    if input.len() > MAX_FORMAT_BYTES {
+        return Err(malformed("format exceeds size limit"));
+    }
+    Ok(input)
 }
 
 fn malformed(message: &str) -> Error {
@@ -130,7 +180,7 @@ fn encode_tensor(name: &str, tensor: &Tensor) -> Result<Vec<u8>> {
     if !tensor.is_contiguous() {
         return Err(malformed("serialized tensors must be contiguous"));
     }
-    if tensor.numel() > MAX_TENSOR_ELEMENTS {
+    if tensor.numel() > MAX_TENSOR_ELEMENTS || tensor.numel() > MAX_FORMAT_BYTES / 8 {
         return Err(malformed("tensor exceeds serialization element limit"));
     }
     let name_bytes = name.as_bytes();
@@ -166,10 +216,7 @@ fn decode_tensor(input: &[u8], offset: &mut usize) -> Result<(String, Tensor)> {
     if name_len > 1_048_576 {
         return Err(malformed("tensor name exceeds limit"));
     }
-    let name_bytes = input
-        .get(*offset..*offset + name_len)
-        .ok_or_else(|| malformed("missing tensor name"))?;
-    *offset += name_len;
+    let name_bytes = take_bytes(input, offset, name_len)?;
     let name = std::str::from_utf8(name_bytes)
         .map_err(|_| malformed("tensor name is not UTF-8"))?
         .to_owned();
@@ -180,7 +227,13 @@ fn decode_tensor(input: &[u8], offset: &mut usize) -> Result<(String, Tensor)> {
     }
     let mut dimensions = Vec::with_capacity(rank);
     for _ in 0..rank {
-        let dimension = take_u64(input, offset)? as usize;
+        let dimension = checked_usize(
+            take_u64(input, offset)?,
+            "tensor dimension exceeds platform limit",
+        )?;
+        if dimension > MAX_TENSOR_ELEMENTS {
+            return Err(malformed("tensor dimension exceeds element limit"));
+        }
         dimensions.push(dimension);
     }
     let stride_count = take_u32(input, offset)? as usize;
@@ -189,27 +242,40 @@ fn decode_tensor(input: &[u8], offset: &mut usize) -> Result<(String, Tensor)> {
     }
     let mut strides = Vec::with_capacity(rank);
     for _ in 0..rank {
-        strides.push(take_u64(input, offset)? as usize);
+        strides.push(checked_usize(
+            take_u64(input, offset)?,
+            "tensor stride exceeds platform limit",
+        )?);
     }
-    let numel = take_u64(input, offset)? as usize;
-    if numel > MAX_TENSOR_ELEMENTS {
+    let numel = checked_usize(
+        take_u64(input, offset)?,
+        "tensor element count exceeds platform limit",
+    )?;
+    if numel > MAX_TENSOR_ELEMENTS || numel > MAX_FORMAT_BYTES / 8 {
         return Err(malformed("tensor exceeds serialization element limit"));
     }
-    let payload_len = take_u64(input, offset)? as usize;
-    if payload_len != numel * 8 {
+    let payload_len = checked_usize(
+        take_u64(input, offset)?,
+        "tensor payload exceeds platform limit",
+    )?;
+    let expected_payload_len = numel
+        .checked_mul(8)
+        .ok_or_else(|| malformed("tensor payload length overflow"))?;
+    if payload_len != expected_payload_len {
         return Err(malformed("tensor payload length mismatch"));
     }
     let checksum = take_u32(input, offset)?;
-    let payload = input
-        .get(*offset..*offset + payload_len)
-        .ok_or_else(|| malformed("truncated tensor payload"))?;
-    *offset += payload_len;
+    let payload = take_bytes(input, offset, payload_len)?;
     if crc32(payload) != checksum {
         return Err(malformed("tensor checksum mismatch"));
     }
     let shape = Shape::new(dimensions)?;
     if shape.numel() != numel {
         return Err(malformed("tensor shape element count mismatch"));
+    }
+    let contiguous = checked_contiguous_strides(&shape)?;
+    if strides != contiguous {
+        return Err(malformed("only contiguous tensor strides are supported"));
     }
     let mut tensor = Tensor::full(
         shape.clone(),
@@ -228,10 +294,6 @@ fn decode_tensor(input: &[u8], offset: &mut usize) -> Result<(String, Tensor)> {
         index += 1;
         value
     })?;
-    let contiguous = rustorch_core::Strides::contiguous(&shape);
-    if strides != contiguous.values() {
-        return Err(malformed("only contiguous tensor strides are supported"));
-    }
     Ok((name, tensor.requires_grad_(false)?))
 }
 
@@ -260,11 +322,16 @@ pub fn tensor_from_bytes(input: &[u8]) -> Result<Tensor> {
     if take_u16(input, &mut offset)? != FORMAT_MAJOR {
         return Err(malformed("unsupported tensor format major version"));
     }
-    let _minor = take_u16(input, &mut offset)?;
+    if take_u16(input, &mut offset)? > FORMAT_MINOR {
+        return Err(malformed("unsupported tensor format minor version"));
+    }
     if take_u32(input, &mut offset)? != 1 {
         return Err(malformed("tensor package must contain one tensor"));
     }
     let (_, tensor) = decode_tensor(input, &mut offset)?;
+    if offset != input.len() {
+        return Err(malformed("trailing tensor data"));
+    }
     Ok(tensor)
 }
 
@@ -275,7 +342,7 @@ pub fn save_tensor(path: impl AsRef<Path>, tensor: &Tensor) -> Result<()> {
 
 /// Loads one tensor with format validation.
 pub fn load_tensor(path: impl AsRef<Path>) -> Result<Tensor> {
-    let input = fs::read(path).map_err(|error| Error::new(ErrorKind::Io, error.to_string()))?;
+    let input = read_limited(path)?;
     tensor_from_bytes(&input)
 }
 
@@ -289,7 +356,15 @@ pub fn state_dict_to_bytes(state: &BTreeMap<String, Tensor>) -> Result<Vec<u8>> 
     push_u16(&mut output, FORMAT_MINOR);
     push_u32(&mut output, state.len() as u32);
     for (name, tensor) in state {
-        output.extend_from_slice(&encode_tensor(name, tensor)?);
+        let encoded = encode_tensor(name, tensor)?;
+        let total = output
+            .len()
+            .checked_add(encoded.len())
+            .ok_or_else(|| malformed("state dict size overflow"))?;
+        if total > MAX_FORMAT_BYTES {
+            return Err(malformed("state dict exceeds size limit"));
+        }
+        output.extend_from_slice(&encoded);
     }
     if output.len() > MAX_FORMAT_BYTES {
         return Err(malformed("state dict exceeds size limit"));
@@ -309,7 +384,9 @@ pub fn state_dict_from_bytes(input: &[u8]) -> Result<BTreeMap<String, Tensor>> {
     if take_u16(input, &mut offset)? != FORMAT_MAJOR {
         return Err(malformed("unsupported state dict major version"));
     }
-    let _minor = take_u16(input, &mut offset)?;
+    if take_u16(input, &mut offset)? > FORMAT_MINOR {
+        return Err(malformed("unsupported state dict minor version"));
+    }
     let count = take_u32(input, &mut offset)? as usize;
     if count > MAX_ENTRIES {
         return Err(malformed("state dict exceeds entry limit"));
@@ -334,7 +411,7 @@ pub fn save_state_dict(path: impl AsRef<Path>, state: &BTreeMap<String, Tensor>)
 
 /// Loads a state dictionary with format validation.
 pub fn load_state_dict(path: impl AsRef<Path>) -> Result<BTreeMap<String, Tensor>> {
-    let input = fs::read(path).map_err(|error| Error::new(ErrorKind::Io, error.to_string()))?;
+    let input = read_limited(path)?;
     state_dict_from_bytes(&input)
 }
 
@@ -372,6 +449,348 @@ pub fn validate_state_dict(
     }
 }
 
+fn safetensors_dtype(dtype: DType) -> Result<&'static str> {
+    match dtype {
+        DType::Bool => Ok("BOOL"),
+        DType::UInt8 => Ok("U8"),
+        DType::Int32 => Ok("I32"),
+        DType::Float32 => Ok("F32"),
+        DType::Float64 => Ok("F64"),
+        _ => Err(malformed("SafeTensors adapter does not support this dtype")),
+    }
+}
+
+fn safetensors_dtype_from_name(name: &str) -> Result<(DType, usize)> {
+    match name {
+        "BOOL" => Ok((DType::Bool, 1)),
+        "U8" => Ok((DType::UInt8, 1)),
+        "I32" => Ok((DType::Int32, 4)),
+        "F32" => Ok((DType::Float32, 4)),
+        "F64" => Ok((DType::Float64, 8)),
+        _ => Err(malformed("unsupported SafeTensors dtype")),
+    }
+}
+
+fn safetensors_tensor_payload(tensor: &Tensor) -> Result<Vec<u8>> {
+    safetensors_dtype(tensor.dtype())?;
+    if tensor.storage_offset() != 0 || !tensor.is_contiguous() {
+        return Err(malformed(
+            "SafeTensors export requires contiguous zero-offset tensors",
+        ));
+    }
+    if tensor.numel() > MAX_TENSOR_ELEMENTS {
+        return Err(malformed("tensor exceeds SafeTensors element limit"));
+    }
+    let payload_len = tensor
+        .numel()
+        .checked_mul(tensor.dtype().element_size())
+        .filter(|length| *length <= MAX_FORMAT_BYTES)
+        .ok_or_else(|| malformed("SafeTensors tensor exceeds size limit"))?;
+    let mut payload = Vec::with_capacity(payload_len);
+    for value in tensor.as_f64_vec() {
+        match tensor.dtype() {
+            DType::Bool => payload.push(u8::from(value != 0.0)),
+            DType::UInt8 => payload.push(value as u8),
+            DType::Int32 => payload.extend_from_slice(&(value as i32).to_le_bytes()),
+            DType::Float32 => payload.extend_from_slice(&(value as f32).to_le_bytes()),
+            DType::Float64 => payload.extend_from_slice(&value.to_le_bytes()),
+            _ => return Err(malformed("unsupported SafeTensors dtype")),
+        }
+    }
+    Ok(payload)
+}
+
+fn safetensors_tensor_from_payload(dtype: DType, shape: Shape, payload: &[u8]) -> Result<Tensor> {
+    let element_size = match dtype {
+        DType::Bool | DType::UInt8 => 1,
+        DType::Int32 | DType::Float32 => 4,
+        DType::Float64 => 8,
+        _ => return Err(malformed("unsupported SafeTensors dtype")),
+    };
+    let expected_len = shape
+        .numel()
+        .checked_mul(element_size)
+        .ok_or_else(|| malformed("SafeTensors payload length overflow"))?;
+    if expected_len != payload.len() {
+        return Err(malformed("SafeTensors payload length mismatch"));
+    }
+    if dtype == DType::Bool && payload.iter().any(|value| *value > 1) {
+        return Err(malformed("invalid SafeTensors boolean payload"));
+    }
+    checked_contiguous_strides(&shape)?;
+    let mut tensor = Tensor::full(
+        shape,
+        rustorch_core::Scalar::Float(0.0),
+        TensorOptions::with_dtype(dtype),
+    )?;
+    let mut index = 0usize;
+    tensor.map_f64_(|_| {
+        let value = match dtype {
+            DType::Bool => {
+                let result = payload[index] != 0;
+                index += 1;
+                f64::from(result)
+            }
+            DType::UInt8 => {
+                let result = payload[index];
+                index += 1;
+                f64::from(result)
+            }
+            DType::Int32 => {
+                let result =
+                    i32::from_le_bytes(payload[index..index + 4].try_into().unwrap_or([0; 4]));
+                index += 4;
+                f64::from(result)
+            }
+            DType::Float32 => {
+                let result =
+                    f32::from_le_bytes(payload[index..index + 4].try_into().unwrap_or([0; 4]));
+                index += 4;
+                f64::from(result)
+            }
+            DType::Float64 => {
+                let result =
+                    f64::from_le_bytes(payload[index..index + 8].try_into().unwrap_or([0; 8]));
+                index += 8;
+                result
+            }
+            _ => 0.0,
+        };
+        value
+    })?;
+    tensor.requires_grad_(false)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SafeTensorHeaderEntry {
+    dtype: String,
+    shape: Vec<u64>,
+    data_offsets: [u64; 2],
+}
+
+struct SafeTensorHeader {
+    tensors: BTreeMap<String, SafeTensorHeaderEntry>,
+    metadata: Option<BTreeMap<String, String>>,
+}
+
+impl<'de> serde::Deserialize<'de> for SafeTensorHeader {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct HeaderVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for HeaderVisitor {
+            type Value = SafeTensorHeader;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a SafeTensors header object")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> std::result::Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                let mut tensors = BTreeMap::new();
+                let mut metadata = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "__metadata__" {
+                        let value = map.next_value::<BTreeMap<String, String>>()?;
+                        if metadata.replace(value).is_some() {
+                            return Err(serde::de::Error::custom(
+                                "duplicate SafeTensors metadata field",
+                            ));
+                        }
+                    } else {
+                        let entry = map.next_value::<SafeTensorHeaderEntry>()?;
+                        if tensors.insert(key, entry).is_some() {
+                            return Err(serde::de::Error::custom(
+                                "duplicate SafeTensors tensor name",
+                            ));
+                        }
+                    }
+                }
+                Ok(SafeTensorHeader { tensors, metadata })
+            }
+        }
+
+        deserializer.deserialize_map(HeaderVisitor)
+    }
+}
+
+/// Serializes contiguous Bool, UInt8, Int32, Float32, or Float64 tensors.
+pub fn safetensors_tensor_to_bytes(tensor: &Tensor) -> Result<Vec<u8>> {
+    let mut state = BTreeMap::new();
+    state.insert("tensor".to_owned(), tensor.clone());
+    safetensors_state_dict_to_bytes(&state)
+}
+
+/// Deserializes one tensor from the tested SafeTensors subset.
+pub fn safetensors_tensor_from_bytes(input: &[u8]) -> Result<Tensor> {
+    let mut state = safetensors_state_dict_from_bytes(input)?;
+    if state.len() != 1 {
+        return Err(malformed("SafeTensors package must contain one tensor"));
+    }
+    state
+        .remove("tensor")
+        .ok_or_else(|| malformed("SafeTensors tensor key is missing"))
+}
+
+/// Serializes a named state dictionary of contiguous Bool, UInt8, Int32,
+/// Float32, or Float64 tensors using SafeTensors.
+pub fn safetensors_state_dict_to_bytes(state: &BTreeMap<String, Tensor>) -> Result<Vec<u8>> {
+    if state.len() > MAX_ENTRIES || state.contains_key("__metadata__") {
+        return Err(malformed("invalid SafeTensors state dictionary"));
+    }
+    let mut header = serde_json::Map::new();
+    let mut payload = Vec::new();
+    let mut estimated_header_size = 2usize;
+    for (name, tensor) in state {
+        if name.len() > 1_048_576 {
+            return Err(malformed("SafeTensors tensor name exceeds limit"));
+        }
+        estimated_header_size = estimated_header_size
+            .checked_add(name.len())
+            .and_then(|size| size.checked_add(160))
+            .ok_or_else(|| malformed("SafeTensors header size overflow"))?;
+        if estimated_header_size > 1_048_576 {
+            return Err(malformed("SafeTensors header exceeds limit"));
+        }
+        let expected_len = tensor
+            .numel()
+            .checked_mul(tensor.dtype().element_size())
+            .and_then(|length| payload.len().checked_add(length))
+            .ok_or_else(|| malformed("SafeTensors payload size overflow"))?;
+        if expected_len > MAX_FORMAT_BYTES {
+            return Err(malformed("SafeTensors package exceeds size limit"));
+        }
+        let bytes = safetensors_tensor_payload(tensor)?;
+        let start = payload.len();
+        let end = start
+            .checked_add(bytes.len())
+            .ok_or_else(|| malformed("SafeTensors payload length overflow"))?;
+        if end > MAX_FORMAT_BYTES {
+            return Err(malformed("SafeTensors package exceeds size limit"));
+        }
+        let entry = serde_json::json!({
+            "dtype": safetensors_dtype(tensor.dtype())?,
+            "shape": tensor.shape().dims(),
+            "data_offsets": [start, end],
+        });
+        header.insert(name.clone(), entry);
+        payload.extend_from_slice(&bytes);
+    }
+    let mut header_bytes = serde_json::to_vec(&header)
+        .map_err(|_| malformed("could not encode SafeTensors header"))?;
+    while (8 + header_bytes.len()) % 8 != 0 {
+        header_bytes.push(b' ');
+    }
+    if header_bytes.len() > 1_048_576 {
+        return Err(malformed("SafeTensors header exceeds limit"));
+    }
+    let total_len = 8usize
+        .checked_add(header_bytes.len())
+        .and_then(|length| length.checked_add(payload.len()))
+        .ok_or_else(|| malformed("SafeTensors package size overflow"))?;
+    if total_len > MAX_FORMAT_BYTES {
+        return Err(malformed("SafeTensors package exceeds size limit"));
+    }
+    let mut output = Vec::with_capacity(total_len);
+    push_u64(&mut output, header_bytes.len() as u64);
+    output.extend_from_slice(&header_bytes);
+    output.extend_from_slice(&payload);
+    Ok(output)
+}
+
+/// Deserializes a named state dictionary from the tested SafeTensors subset.
+pub fn safetensors_state_dict_from_bytes(input: &[u8]) -> Result<BTreeMap<String, Tensor>> {
+    if input.len() > MAX_FORMAT_BYTES || input.len() < 8 {
+        return Err(malformed("invalid SafeTensors package size"));
+    }
+    let header_len = checked_usize(
+        u64::from_le_bytes(
+            input[..8]
+                .try_into()
+                .map_err(|_| malformed("truncated SafeTensors header length"))?,
+        ),
+        "SafeTensors header exceeds platform limit",
+    )?;
+    if header_len == 0 || header_len > 1_048_576 || header_len % 8 != 0 {
+        return Err(malformed("SafeTensors header exceeds limit"));
+    }
+    let payload_start = 8usize
+        .checked_add(header_len)
+        .ok_or_else(|| malformed("SafeTensors header length overflow"))?;
+    if payload_start > input.len() {
+        return Err(malformed("truncated SafeTensors header"));
+    }
+    let header: SafeTensorHeader = serde_json::from_slice(&input[8..payload_start])
+        .map_err(|_| malformed("invalid SafeTensors JSON header"))?;
+    let _metadata = header.metadata;
+    if header.tensors.len() > MAX_ENTRIES {
+        return Err(malformed("SafeTensors entry limit exceeded"));
+    }
+    let payload = &input[payload_start..];
+    let mut entries = Vec::new();
+    for (name, entry) in header.tensors {
+        let (dtype, element_size) = safetensors_dtype_from_name(&entry.dtype)?;
+        let dimensions = entry
+            .shape
+            .into_iter()
+            .map(|dimension| {
+                checked_usize(dimension, "SafeTensors dimension exceeds platform limit")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if dimensions.len() > 64
+            || dimensions
+                .iter()
+                .any(|dimension| *dimension > MAX_TENSOR_ELEMENTS)
+        {
+            return Err(malformed("SafeTensors rank exceeds limit"));
+        }
+        let shape = Shape::new(dimensions)?;
+        if shape.numel() > MAX_TENSOR_ELEMENTS {
+            return Err(malformed("SafeTensors tensor exceeds element limit"));
+        }
+        let start = checked_usize(
+            entry.data_offsets[0],
+            "SafeTensors offset exceeds platform limit",
+        )?;
+        let end = checked_usize(
+            entry.data_offsets[1],
+            "SafeTensors offset exceeds platform limit",
+        )?;
+        let expected_len = shape
+            .numel()
+            .checked_mul(element_size)
+            .ok_or_else(|| malformed("SafeTensors payload length overflow"))?;
+        if start > end || end.checked_sub(start) != Some(expected_len) || end > payload.len() {
+            return Err(malformed("SafeTensors payload length mismatch"));
+        }
+        entries.push((name.clone(), dtype, shape, start, end));
+    }
+    entries.sort_by_key(|entry| (entry.3, entry.4));
+    let mut expected_offset = 0usize;
+    for entry in &entries {
+        if entry.3 != expected_offset {
+            return Err(malformed("SafeTensors payload ranges overlap or have gaps"));
+        }
+        expected_offset = entry.4;
+    }
+    if expected_offset != payload.len() {
+        return Err(malformed("SafeTensors payload has unreferenced bytes"));
+    }
+    let mut result = BTreeMap::new();
+    for (name, dtype, shape, start, end) in entries {
+        let tensor = safetensors_tensor_from_payload(dtype, shape, &payload[start..end])?;
+        if result.insert(name, tensor).is_some() {
+            return Err(malformed("duplicate SafeTensors tensor name"));
+        }
+    }
+    Ok(result)
+}
+
 /// A portable checkpoint containing state and string metadata.
 #[derive(Debug, Clone)]
 pub struct Checkpoint {
@@ -383,6 +802,10 @@ pub struct Checkpoint {
 
 /// Saves a checkpoint atomically.
 pub fn save_checkpoint(path: impl AsRef<Path>, checkpoint: &Checkpoint) -> Result<()> {
+    atomic_write(path.as_ref(), &checkpoint_to_bytes(checkpoint)?)
+}
+
+fn checkpoint_to_bytes(checkpoint: &Checkpoint) -> Result<Vec<u8>> {
     let state_bytes = state_dict_to_bytes(&checkpoint.state)?;
     if checkpoint.metadata.len() > MAX_ENTRIES {
         return Err(malformed("checkpoint metadata exceeds entry limit"));
@@ -396,20 +819,38 @@ pub fn save_checkpoint(path: impl AsRef<Path>, checkpoint: &Checkpoint) -> Resul
     for (key, value) in &checkpoint.metadata {
         let key_bytes = key.as_bytes();
         let value_bytes = value.as_bytes();
+        if key_bytes.len() > 1_048_576 || value_bytes.len() > 1_048_576 {
+            return Err(malformed("checkpoint metadata field exceeds limit"));
+        }
+        let field_size = 8usize
+            .checked_add(key_bytes.len())
+            .and_then(|size| size.checked_add(value_bytes.len()))
+            .and_then(|size| output.len().checked_add(size))
+            .ok_or_else(|| malformed("checkpoint size overflow"))?;
+        if field_size > MAX_FORMAT_BYTES {
+            return Err(malformed("checkpoint exceeds size limit"));
+        }
         push_u32(&mut output, key_bytes.len() as u32);
         output.extend_from_slice(key_bytes);
         push_u32(&mut output, value_bytes.len() as u32);
         output.extend_from_slice(value_bytes);
     }
     output.extend_from_slice(&state_bytes);
+    if output.len() + 4 > MAX_FORMAT_BYTES {
+        return Err(malformed("checkpoint exceeds size limit"));
+    }
     let package_checksum = crc32(&output);
     push_u32(&mut output, package_checksum);
-    atomic_write(path.as_ref(), &output)
+    Ok(output)
 }
 
 /// Loads a checkpoint with checksums and metadata limits.
 pub fn load_checkpoint(path: impl AsRef<Path>) -> Result<Checkpoint> {
-    let input = fs::read(path).map_err(|error| Error::new(ErrorKind::Io, error.to_string()))?;
+    let input = read_limited(path)?;
+    checkpoint_from_bytes(&input)
+}
+
+fn checkpoint_from_bytes(input: &[u8]) -> Result<Checkpoint> {
     if input.len() > MAX_FORMAT_BYTES || input.len() < 28 {
         return Err(malformed("invalid checkpoint package size"));
     }
@@ -420,13 +861,18 @@ pub fn load_checkpoint(path: impl AsRef<Path>) -> Result<Checkpoint> {
     if take_u16(&input, &mut offset)? != FORMAT_MAJOR {
         return Err(malformed("unsupported checkpoint major version"));
     }
-    let _minor = take_u16(&input, &mut offset)?;
+    if take_u16(&input, &mut offset)? > FORMAT_MINOR {
+        return Err(malformed("unsupported checkpoint minor version"));
+    }
     let checksum_offset = input.len() - 4;
     let package_checksum = take_u32(&input[checksum_offset..], &mut 0usize)?;
     if package_checksum != crc32(&input[..checksum_offset]) {
         return Err(malformed("checkpoint package checksum mismatch"));
     }
-    let state_len = take_u64(&input, &mut offset)? as usize;
+    let state_len = checked_usize(
+        take_u64(&input, &mut offset)?,
+        "checkpoint state exceeds platform limit",
+    )?;
     let state_checksum = take_u32(&input, &mut offset)?;
     let metadata_count = take_u32(&input, &mut offset)? as usize;
     if metadata_count > MAX_ENTRIES {
@@ -438,10 +884,7 @@ pub fn load_checkpoint(path: impl AsRef<Path>) -> Result<Checkpoint> {
         if key_len > 1_048_576 {
             return Err(malformed("checkpoint key exceeds limit"));
         }
-        let key_bytes = input
-            .get(offset..offset + key_len)
-            .ok_or_else(|| malformed("truncated checkpoint key"))?;
-        offset += key_len;
+        let key_bytes = take_bytes(&input, &mut offset, key_len)?;
         let key = std::str::from_utf8(key_bytes)
             .map_err(|_| malformed("checkpoint key is not UTF-8"))?
             .to_owned();
@@ -449,10 +892,7 @@ pub fn load_checkpoint(path: impl AsRef<Path>) -> Result<Checkpoint> {
         if value_len > 1_048_576 {
             return Err(malformed("checkpoint value exceeds limit"));
         }
-        let value_bytes = input
-            .get(offset..offset + value_len)
-            .ok_or_else(|| malformed("truncated checkpoint value"))?;
-        offset += value_len;
+        let value_bytes = take_bytes(&input, &mut offset, value_len)?;
         let value = std::str::from_utf8(value_bytes)
             .map_err(|_| malformed("checkpoint value is not UTF-8"))?
             .to_owned();
@@ -460,15 +900,167 @@ pub fn load_checkpoint(path: impl AsRef<Path>) -> Result<Checkpoint> {
             return Err(malformed("duplicate checkpoint metadata key"));
         }
     }
-    if offset + state_len != checksum_offset {
+    if offset.checked_add(state_len) != Some(checksum_offset) {
         return Err(malformed("checkpoint state length mismatch"));
     }
-    let state_bytes = &input[offset..offset + state_len];
+    let state_bytes = take_bytes(&input, &mut offset, state_len)?;
     if crc32(state_bytes) != state_checksum {
         return Err(malformed("checkpoint state checksum mismatch"));
     }
     let state = state_dict_from_bytes(state_bytes)?;
     Ok(Checkpoint { state, metadata })
+}
+
+const TRAINING_STATE_KIND: &str = "__rustorch_training_state_kind";
+const TRAINING_STATE_NAME: &str = "__rustorch_training_state_name";
+const TRAINING_STATE_STEP: &str = "__rustorch_training_state_step";
+const TRAINING_STATE_LR: &str = "__rustorch_training_state_learning_rate";
+const TRAINING_STATE_METADATA: &str = "__rustorch_training_state_metadata";
+
+/// Caller-provided optimizer state data; tensor names and metadata are opaque to this crate.
+#[derive(Debug, Clone)]
+pub struct OptimizerState {
+    /// Optimizer identifier, for example `SGD` or `Adam`.
+    pub name: String,
+    /// Optimizer update count.
+    pub step: u64,
+    /// Learning rate at the time of saving.
+    pub learning_rate: f64,
+    /// Opaque tensor state such as momentum buffers or Adam moments.
+    pub tensors: BTreeMap<String, Tensor>,
+    /// Opaque configuration and auxiliary values.
+    pub metadata: BTreeMap<String, String>,
+}
+
+/// Caller-provided scheduler state data.
+#[derive(Debug, Clone)]
+pub struct SchedulerState {
+    /// Scheduler identifier, for example `StepLR`.
+    pub name: String,
+    /// Scheduler update count.
+    pub step: u64,
+    /// Learning rate at the time of saving.
+    pub learning_rate: f64,
+    /// Opaque configuration and auxiliary values.
+    pub metadata: BTreeMap<String, String>,
+}
+
+fn training_state_bytes(
+    kind: &str,
+    name: &str,
+    step: u64,
+    learning_rate: f64,
+    tensors: BTreeMap<String, Tensor>,
+    metadata: &BTreeMap<String, String>,
+) -> Result<Vec<u8>> {
+    if name.is_empty() || !learning_rate.is_finite() || learning_rate < 0.0 {
+        return Err(malformed("invalid optimizer or scheduler state"));
+    }
+    let metadata = serde_json::to_string(metadata)
+        .map_err(|_| malformed("could not encode training state metadata"))?;
+    let checkpoint = Checkpoint {
+        state: tensors,
+        metadata: BTreeMap::from([
+            (TRAINING_STATE_KIND.to_owned(), kind.to_owned()),
+            (TRAINING_STATE_NAME.to_owned(), name.to_owned()),
+            (TRAINING_STATE_STEP.to_owned(), step.to_string()),
+            (TRAINING_STATE_LR.to_owned(), learning_rate.to_string()),
+            (TRAINING_STATE_METADATA.to_owned(), metadata),
+        ]),
+    };
+    checkpoint_to_bytes(&checkpoint)
+}
+
+fn parse_training_state(
+    bytes: &[u8],
+    expected_kind: &str,
+) -> Result<(
+    String,
+    u64,
+    f64,
+    BTreeMap<String, Tensor>,
+    BTreeMap<String, String>,
+)> {
+    let checkpoint = checkpoint_from_bytes(bytes)?;
+    let metadata = checkpoint.metadata;
+    if metadata.len() != 5
+        || metadata.get(TRAINING_STATE_KIND).map(String::as_str) != Some(expected_kind)
+    {
+        return Err(malformed("training state kind or metadata is invalid"));
+    }
+    let name = metadata
+        .get(TRAINING_STATE_NAME)
+        .ok_or_else(|| malformed("training state name is missing"))?
+        .clone();
+    let step = metadata
+        .get(TRAINING_STATE_STEP)
+        .ok_or_else(|| malformed("training state step is missing"))?
+        .parse::<u64>()
+        .map_err(|_| malformed("invalid training state step"))?;
+    let learning_rate = metadata
+        .get(TRAINING_STATE_LR)
+        .ok_or_else(|| malformed("training state learning rate is missing"))?
+        .parse::<f64>()
+        .map_err(|_| malformed("invalid training state learning rate"))?;
+    if name.is_empty() || !learning_rate.is_finite() || learning_rate < 0.0 {
+        return Err(malformed("invalid optimizer or scheduler state"));
+    }
+    let auxiliary = metadata
+        .get(TRAINING_STATE_METADATA)
+        .ok_or_else(|| malformed("training state metadata is missing"))?;
+    let auxiliary = serde_json::from_str::<BTreeMap<String, String>>(auxiliary)
+        .map_err(|_| malformed("invalid training state metadata"))?;
+    Ok((name, step, learning_rate, checkpoint.state, auxiliary))
+}
+
+/// Serializes opaque optimizer state in the checksummed checkpoint envelope.
+pub fn optimizer_state_to_bytes(state: &OptimizerState) -> Result<Vec<u8>> {
+    training_state_bytes(
+        "optimizer",
+        &state.name,
+        state.step,
+        state.learning_rate,
+        state.tensors.clone(),
+        &state.metadata,
+    )
+}
+
+/// Deserializes opaque optimizer state from the checksummed checkpoint envelope.
+pub fn optimizer_state_from_bytes(input: &[u8]) -> Result<OptimizerState> {
+    let (name, step, learning_rate, tensors, metadata) = parse_training_state(input, "optimizer")?;
+    Ok(OptimizerState {
+        name,
+        step,
+        learning_rate,
+        tensors,
+        metadata,
+    })
+}
+
+/// Serializes opaque scheduler state in the checksummed checkpoint envelope.
+pub fn scheduler_state_to_bytes(state: &SchedulerState) -> Result<Vec<u8>> {
+    training_state_bytes(
+        "scheduler",
+        &state.name,
+        state.step,
+        state.learning_rate,
+        BTreeMap::new(),
+        &state.metadata,
+    )
+}
+
+/// Deserializes opaque scheduler state from the checksummed checkpoint envelope.
+pub fn scheduler_state_from_bytes(input: &[u8]) -> Result<SchedulerState> {
+    let (name, step, learning_rate, tensors, metadata) = parse_training_state(input, "scheduler")?;
+    if !tensors.is_empty() {
+        return Err(malformed("scheduler state cannot contain tensor state"));
+    }
+    Ok(SchedulerState {
+        name,
+        step,
+        learning_rate,
+        metadata,
+    })
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -501,6 +1093,19 @@ mod tests {
     use super::*;
     use rustorch_core::DType;
 
+    fn test_path(extension: &str) -> std::path::PathBuf {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("target");
+        fs::create_dir_all(&directory).unwrap();
+        directory.join(format!(
+            "rustorch-serialize-test-{}.{}",
+            std::process::id(),
+            extension
+        ))
+    }
+
     #[test]
     fn tensor_bytes_round_trip() {
         let tensor = Tensor::from_slice_f64(&[1.25, -2.5, 3.75], [3]).unwrap();
@@ -509,6 +1114,14 @@ mod tests {
         assert_eq!(restored.shape(), tensor.shape());
         assert_eq!(restored.dtype(), DType::Float64);
         assert_eq!(restored.as_f64_vec(), tensor.as_f64_vec());
+    }
+
+    #[test]
+    fn tensor_decoder_rejects_trailing_data() {
+        let tensor = Tensor::from_slice_f64(&[1.0], [1]).unwrap();
+        let mut bytes = tensor_to_bytes(&tensor).unwrap();
+        bytes.push(0);
+        assert!(tensor_from_bytes(&bytes).is_err());
     }
 
     #[test]
@@ -534,8 +1147,7 @@ mod tests {
         metadata.insert("epoch".to_owned(), "7".to_owned());
         metadata.insert("seed".to_owned(), "42".to_owned());
         let checkpoint = Checkpoint { state, metadata };
-        let dir = std::env::temp_dir();
-        let path = dir.join(format!("rustorch-phase5-{}.chk", std::process::id()));
+        let path = test_path("chk");
         save_checkpoint(&path, &checkpoint).unwrap();
         let restored = load_checkpoint(&path).unwrap();
         assert_eq!(
@@ -547,6 +1159,98 @@ mod tests {
             vec![4.0, 5.0]
         );
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn safetensors_state_dict_round_trip_and_rejects_oversized_header() {
+        let mut state = BTreeMap::new();
+        state.insert(
+            "weights".to_owned(),
+            Tensor::from_slice_f32(&[1.5, -2.0], [2]).unwrap(),
+        );
+        state.insert(
+            "bias".to_owned(),
+            Tensor::from_slice_i32(&[3, -4], [2]).unwrap(),
+        );
+        let bytes = safetensors_state_dict_to_bytes(&state).unwrap();
+        let restored = safetensors_state_dict_from_bytes(&bytes).unwrap();
+        assert_eq!(
+            restored["weights"].as_f64_vec(),
+            state["weights"].as_f64_vec()
+        );
+        assert_eq!(restored["bias"].dtype(), DType::Int32);
+        state.insert(
+            "double".to_owned(),
+            Tensor::from_slice_f64(&[0.125], [1]).unwrap(),
+        );
+        state.insert(
+            "bytes".to_owned(),
+            Tensor::from_slice_u8(&[0, 255], [2]).unwrap(),
+        );
+        state.insert(
+            "mask".to_owned(),
+            Tensor::from_slice_bool(&[true, false], [2]).unwrap(),
+        );
+        let all_types =
+            safetensors_state_dict_from_bytes(&safetensors_state_dict_to_bytes(&state).unwrap())
+                .unwrap();
+        for name in ["double", "bytes", "mask"] {
+            assert_eq!(all_types[name].as_f64_vec(), state[name].as_f64_vec());
+            assert_eq!(all_types[name].dtype(), state[name].dtype());
+        }
+        let mut invalid = bytes;
+        invalid[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(safetensors_state_dict_from_bytes(&invalid).is_err());
+    }
+
+    #[test]
+    fn safetensors_rejects_duplicate_json_fields() {
+        let header = br#"{"x":{"dtype":"F32","dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+        let mut bytes = Vec::new();
+        let mut padded_header = header.to_vec();
+        while (8 + padded_header.len()) % 8 != 0 {
+            padded_header.push(b' ');
+        }
+        push_u64(&mut bytes, padded_header.len() as u64);
+        bytes.extend_from_slice(&padded_header);
+        bytes.extend_from_slice(&[0; 4]);
+        assert!(safetensors_state_dict_from_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn optimizer_and_scheduler_state_round_trip() {
+        let mut tensors = BTreeMap::new();
+        tensors.insert(
+            "momentum.weight".to_owned(),
+            Tensor::from_slice_f64(&[0.25, 0.5], [2]).unwrap(),
+        );
+        let optimizer = OptimizerState {
+            name: "SGD".to_owned(),
+            step: 9,
+            learning_rate: 0.01,
+            tensors,
+            metadata: BTreeMap::from([("momentum".to_owned(), "0.9".to_owned())]),
+        };
+        let restored =
+            optimizer_state_from_bytes(&optimizer_state_to_bytes(&optimizer).unwrap()).unwrap();
+        assert_eq!(restored.name, "SGD");
+        assert_eq!(restored.step, 9);
+        assert_eq!(
+            restored.tensors["momentum.weight"].as_f64_vec(),
+            vec![0.25, 0.5]
+        );
+
+        let scheduler = SchedulerState {
+            name: "StepLR".to_owned(),
+            step: 4,
+            learning_rate: 0.005,
+            metadata: BTreeMap::from([("gamma".to_owned(), "0.5".to_owned())]),
+        };
+        let restored =
+            scheduler_state_from_bytes(&scheduler_state_to_bytes(&scheduler).unwrap()).unwrap();
+        assert_eq!(restored.name, "StepLR");
+        assert_eq!(restored.step, 4);
+        assert_eq!(restored.metadata["gamma"], "0.5");
     }
 
     #[test]
