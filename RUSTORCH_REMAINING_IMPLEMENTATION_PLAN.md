@@ -34,6 +34,22 @@ This plan covers:
 - profiling and benchmark delivery;
 - cross-cutting safety and release requirements.
 
+## Focused design and implementation plans
+
+These companion documents decompose the unfinished backend and dtype work into
+independently reviewable designs with phases, validation gates, and acceptance
+criteria:
+
+- [Native CUDA](./RUSTORCH_CUDA_IMPLEMENTATION_PLAN.md)
+- [Native Apple MPS](./RUSTORCH_MPS_IMPLEMENTATION_PLAN.md)
+- [TCP distributed transport](./RUSTORCH_TCP_IMPLEMENTATION_PLAN.md)
+- [Distributed data parallel](./RUSTORCH_DDP_IMPLEMENTATION_PLAN.md)
+- [ONNX import/export](./RUSTORCH_ONNX_IMPLEMENTATION_PLAN.md)
+- [Complex tensors](./RUSTORCH_COMPLEX_IMPLEMENTATION_PLAN.md)
+- [Float8](./RUSTORCH_FLOAT8_IMPLEMENTATION_PLAN.md)
+- [Sparse tensors and autograd](./RUSTORCH_SPARSE_IMPLEMENTATION_PLAN.md)
+- [Quantization](./RUSTORCH_QUANTIZATION_IMPLEMENTATION_PLAN.md)
+
 ---
 
 ## 1. Current Baseline
