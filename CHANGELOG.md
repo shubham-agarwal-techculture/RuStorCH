@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Added a bounded TCP coordinator and process groups for framed, checksummed
+  barrier and floating-point all-reduce collectives with timeouts.
+- Added an explicit DDP wrapper that synchronizes CPU gradients with sum/mean
+  and treats missing local gradients as zeros.
+- Expanded graph and ONNX export with Exp, Log, Sqrt, Tanh, and Reshape.
+- Added validated CSR/CSC conversion, sparse arithmetic/reductions/transposes,
+  first-order CSR-by-dense autograd, and bounded sparse serialization.
+- Added per-channel affine/symmetric quantization metadata and quantize,
+  dequantize, and fake-quantize execution.
 - Added bounded background-worker prefetch for map-style and iterable data
   loaders, with cancellation-aware shutdown and ordering tests.
 - Hardened graph shape inference, ONNX protobuf metadata/initializer encoding,

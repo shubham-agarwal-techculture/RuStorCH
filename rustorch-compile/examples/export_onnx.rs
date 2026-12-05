@@ -1,4 +1,4 @@
-//! Export a small matrix multiply and ReLU graph as ONNX.
+//! Export a graph with matrix, reshape, and common unary ONNX operators.
 
 use rustorch_compile::{export_onnx_protobuf, GraphAttribute, GraphBuilder, GraphOp, GraphValue};
 use rustorch_core::{DType, Device, Layout};
@@ -30,7 +30,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "transpose weight",
     )?;
     let product = builder.node(GraphOp::MatMul, &[input, transposed], Vec::new(), "linear")?;
-    let output = builder.node(GraphOp::Relu, &[product], Vec::new(), "relu")?;
+    let relu = builder.node(GraphOp::Relu, &[product], Vec::new(), "relu")?;
+    let reshaped = builder.node(
+        GraphOp::Reshape,
+        &[relu],
+        vec![GraphAttribute::Shape(vec![2])],
+        "reshape output",
+    )?;
+    let exponent = builder.node(GraphOp::Exp, &[reshaped], Vec::new(), "exp")?;
+    let logarithm = builder.node(GraphOp::Log, &[exponent], Vec::new(), "log")?;
+    let root = builder.node(GraphOp::Sqrt, &[logarithm], Vec::new(), "sqrt")?;
+    let output = builder.node(GraphOp::Tanh, &[root], Vec::new(), "tanh")?;
     let graph = builder.finish(&[output])?;
     fs::write(path, export_onnx_protobuf(&graph)?)?;
     Ok(())

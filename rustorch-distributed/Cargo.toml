@@ -8,6 +8,7 @@ authors.workspace = true
 repository.workspace = true
 [dependencies]
 rustorch-core.workspace = true
+rustorch-nn.workspace = true
 rustorch-tensor.workspace = true
 [lints]
 workspace = true

@@ -2,9 +2,10 @@
 
 ## Status
 
-Partial implementation. Phase 7 now provides public COO sparse and per-tensor
-quantized tensor substrates, but the complete sparse, quantized, complex,
-float8, and accelerator matrices remain bounded or unsupported.
+Partial implementation. Phase 7 now provides COO/CSR/CSC CPU sparse operations,
+bounded sparse serialization, first-order CSR-by-dense autograd, and per-tensor
+and per-channel quantization execution. The complete sparse-autograd, quantized
+operator/training, complex, float8, and accelerator matrices remain incomplete.
 
 ## Implemented
 
@@ -13,7 +14,13 @@ float8, and accelerator matrices remain bounded or unsupported.
 - Added per-tensor affine/symmetric metadata validation.
 - Added COO construction, duplicate coalescing, dense conversion, sparse
   sum, and rank-2 sparse matmul.
-- Added per-tensor int8/uint8 quantize, dequantize, and fake-quantize APIs.
+- Added validated CSR/CSC construction and COO conversion, sparse arithmetic,
+  reductions, transpose, and CSR/CSC-by-dense matmul.
+- Added bounded, versioned CSR/CSC serialization.
+- Added first-order autograd for CSR-by-dense matmul through a caller-supplied
+  differentiable values tensor and the dense right operand.
+- Added per-tensor and per-channel int8/uint8 quantize, dequantize, and
+  inference-style fake-quantize APIs.
 - Added dtype-promotion helper contracts.
 - Added complex64/complex128 capability types.
 - Added explicit float8 E4M3/E5M2 format types.
@@ -23,15 +30,15 @@ float8, and accelerator matrices remain bounded or unsupported.
 
 ## Explicitly Unsupported
 
-- CSR/CSC storage and kernels.
 - Sparse GPU kernels and distributed sparse collectives.
-- Per-channel quantization metadata execution.
 - Quantized linear and convolution kernels.
-- Quantized training backward/autograd.
+- Sparse elementwise autograd, CSC matmul autograd, higher-order sparse
+  gradients, and sparse-layout gradient accumulation.
+- Straight-through fake-quant autograd and quantized training behavior.
 - Complex tensor storage and arithmetic.
 - Float8 tensor storage and arithmetic.
 - Hardware-accelerated mixed precision.
-- Quantized and sparse accelerator serialization.
+- Quantized accelerator serialization and state-dict integration.
 
 ## Validation
 
@@ -42,9 +49,8 @@ float8, and accelerator matrices remain bounded or unsupported.
 
 ## Remaining Work
 
-- CSR/CSC representations and pointer validation.
-- Sparse autograd backward nodes.
-- Per-channel quantization.
+- Complete sparse autograd and sparse-layout gradient semantics.
+- Per-channel observer/calibration integration.
 - Quantized linear and convolution.
 - Complex storage, arithmetic, and conjugate gradients.
 - Float8 emulation and backend-supported operations.

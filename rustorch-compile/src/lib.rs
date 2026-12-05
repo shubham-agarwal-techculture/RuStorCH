@@ -31,6 +31,10 @@ pub enum GraphOp {
     Relu,
     Neg,
     Sum,
+    Exp,
+    Log,
+    Sqrt,
+    Tanh,
 }
 
 impl GraphOp {
@@ -47,6 +51,10 @@ impl GraphOp {
             Self::Relu => "Relu",
             Self::Neg => "Neg",
             Self::Sum => "ReduceSum",
+            Self::Exp => "Exp",
+            Self::Log => "Log",
+            Self::Sqrt => "Sqrt",
+            Self::Tanh => "Tanh",
         }
     }
 }
@@ -238,7 +246,12 @@ fn infer_node_value(node: &GraphNode, inputs: &[&GraphValue]) -> Result<GraphVal
             }
             shape.dims().to_vec()
         }
-        GraphOp::Relu | GraphOp::Neg => {
+        GraphOp::Relu
+        | GraphOp::Neg
+        | GraphOp::Exp
+        | GraphOp::Log
+        | GraphOp::Sqrt
+        | GraphOp::Tanh => {
             if inputs.len() != 1 {
                 return Err(invalid());
             }
@@ -466,6 +479,10 @@ impl CompiledGraph {
                 GraphOp::Relu => values[&node.inputs[0]].clamp(0.0, f64::MAX)?,
                 GraphOp::Neg => values[&node.inputs[0]].neg()?,
                 GraphOp::Sum => values[&node.inputs[0]].sum_tensor()?,
+                GraphOp::Exp => values[&node.inputs[0]].exp()?,
+                GraphOp::Log => values[&node.inputs[0]].log()?,
+                GraphOp::Sqrt => values[&node.inputs[0]].sqrt()?,
+                GraphOp::Tanh => values[&node.inputs[0]].tanh()?,
             };
             values.insert(node.output, output);
         }
@@ -518,6 +535,10 @@ pub fn compile_for(graph: &Graph, device: LoweringDevice) -> Result<CompiledGrap
                         | GraphOp::Relu
                         | GraphOp::Neg
                         | GraphOp::Sum
+                        | GraphOp::Exp
+                        | GraphOp::Log
+                        | GraphOp::Sqrt
+                        | GraphOp::Tanh
                 ) {
                     return Err(Error::new(
                         ErrorKind::UnsupportedOperator,
@@ -546,6 +567,10 @@ pub fn compile_for(graph: &Graph, device: LoweringDevice) -> Result<CompiledGrap
                         | GraphOp::Relu
                         | GraphOp::Neg
                         | GraphOp::Sum
+                        | GraphOp::Exp
+                        | GraphOp::Log
+                        | GraphOp::Sqrt
+                        | GraphOp::Tanh
                 ) {
                     return Err(Error::new(
                         ErrorKind::UnsupportedOperator,
@@ -941,6 +966,10 @@ pub fn decode_graph(input: &[u8]) -> Result<Graph> {
             7 => GraphOp::Relu,
             8 => GraphOp::Neg,
             9 => GraphOp::Sum,
+            10 => GraphOp::Exp,
+            11 => GraphOp::Log,
+            12 => GraphOp::Sqrt,
+            13 => GraphOp::Tanh,
             _ => return Err(malformed("unknown graph operator")),
         };
         let output = take_u64(input, &mut offset)?;
@@ -1143,6 +1172,28 @@ fn onnx_attribute_ints(name: &[u8], values: &[usize]) -> Vec<u8> {
     attribute
 }
 
+fn onnx_reshape_initializer(name: &str, dimensions: &[usize]) -> Result<Vec<u8>> {
+    let mut initializer = Vec::new();
+    protobuf_field_varint(
+        &mut initializer,
+        1,
+        u64::try_from(dimensions.len())
+            .map_err(|_| Error::new(ErrorKind::InvalidShape, "reshape rank overflow"))?,
+    );
+    protobuf_field_varint(&mut initializer, 2, 7);
+    for &dimension in dimensions {
+        let value = i64::try_from(dimension).map_err(|_| {
+            Error::new(
+                ErrorKind::InvalidShape,
+                "ONNX reshape dimension exceeds int64 range",
+            )
+        })?;
+        protobuf_field_varint(&mut initializer, 7, u64::from_ne_bytes(value.to_ne_bytes()));
+    }
+    protobuf_field_bytes(&mut initializer, 8, name.as_bytes());
+    Ok(initializer)
+}
+
 fn onnx_node(node: &GraphNode, names: &BTreeMap<u64, String>) -> Result<Vec<u8>> {
     let mut output = Vec::new();
     for input in &node.inputs {
@@ -1150,6 +1201,18 @@ fn onnx_node(node: &GraphNode, names: &BTreeMap<u64, String>) -> Result<Vec<u8>>
             Error::new(ErrorKind::InvalidShape, "ONNX node input name is missing")
         })?;
         protobuf_field_bytes(&mut output, 1, name.as_bytes());
+    }
+    if node.op == GraphOp::Reshape {
+        if node.inputs.len() != 1
+            || !matches!(node.attributes.first(), Some(GraphAttribute::Shape(_)))
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "ONNX Reshape requires one data input and a shape attribute",
+            ));
+        }
+        let shape_input = format!("__rustorch_reshape_shape_{}", node.id);
+        protobuf_field_bytes(&mut output, 1, shape_input.as_bytes());
     }
     let output_name = names
         .get(&node.output)
@@ -1169,10 +1232,12 @@ fn onnx_node(node: &GraphNode, names: &BTreeMap<u64, String>) -> Result<Vec<u8>>
             protobuf_field_bytes(&mut output, 5, &onnx_attribute_int(b"keepdims", 0));
         }
         GraphOp::Reshape => {
-            return Err(Error::new(
-                ErrorKind::UnsupportedOperator,
-                "ONNX Reshape export is not implemented",
-            ));
+            if !matches!(node.attributes.first(), Some(GraphAttribute::Shape(_))) {
+                return Err(Error::new(
+                    ErrorKind::InvalidShape,
+                    "ONNX Reshape shape attribute is missing",
+                ));
+            }
         }
         _ => {}
     }
@@ -1203,6 +1268,20 @@ pub fn export_onnx_protobuf(graph: &Graph) -> Result<Vec<u8>> {
             "ONNX value names must be unique",
         ));
     }
+    let mut auxiliary_names = BTreeSet::new();
+    for node in graph
+        .nodes
+        .iter()
+        .filter(|node| node.op == GraphOp::Reshape)
+    {
+        let name = format!("__rustorch_reshape_shape_{}", node.id);
+        if names.values().any(|existing| existing == &name) || !auxiliary_names.insert(name) {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "ONNX generated initializer name collides with graph value",
+            ));
+        }
+    }
 
     let mut graph_proto = Vec::new();
     for node in &graph.nodes {
@@ -1211,6 +1290,24 @@ pub fn export_onnx_protobuf(graph: &Graph) -> Result<Vec<u8>> {
     protobuf_field_bytes(&mut graph_proto, 2, graph.name.as_bytes());
     for constant in &graph.constants {
         protobuf_field_bytes(&mut graph_proto, 5, &onnx_initializer(constant)?);
+    }
+    for node in graph
+        .nodes
+        .iter()
+        .filter(|node| node.op == GraphOp::Reshape)
+    {
+        let Some(GraphAttribute::Shape(shape)) = node.attributes.first() else {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "ONNX Reshape shape attribute is missing",
+            ));
+        };
+        let name = format!("__rustorch_reshape_shape_{}", node.id);
+        protobuf_field_bytes(
+            &mut graph_proto,
+            5,
+            &onnx_reshape_initializer(&name, shape)?,
+        );
     }
     for input in &graph.inputs {
         protobuf_field_bytes(&mut graph_proto, 11, &onnx_value_info(input));
@@ -1572,6 +1669,61 @@ mod tests {
         assert!(bytes
             .windows(b"rustorch".len())
             .any(|window| window == b"rustorch"));
+    }
+
+    #[test]
+    fn unary_operators_and_reshape_export_to_onnx() {
+        let mut builder = GraphBuilder::new("unary-reshape");
+        let input = builder
+            .input("input", &[2, 2], DType::Float64, Device::Cpu)
+            .unwrap();
+        let exp = builder
+            .node(GraphOp::Exp, &[input.clone()], Vec::new(), "exp")
+            .unwrap();
+        let log = builder
+            .node(GraphOp::Log, &[exp], Vec::new(), "log")
+            .unwrap();
+        let sqrt = builder
+            .node(GraphOp::Sqrt, &[input.clone()], Vec::new(), "sqrt")
+            .unwrap();
+        let tanh = builder
+            .node(GraphOp::Tanh, &[input.clone()], Vec::new(), "tanh")
+            .unwrap();
+        let reshape = builder
+            .node(
+                GraphOp::Reshape,
+                &[input],
+                vec![GraphAttribute::Shape(vec![4])],
+                "reshape",
+            )
+            .unwrap();
+        let graph = builder.finish(&[log, sqrt, tanh, reshape]).unwrap();
+        let serialized = encode_graph(&graph).unwrap();
+        let decoded = decode_graph(&serialized).unwrap();
+        let input = Tensor::from_slice_f64(&[1.0, 4.0, 9.0, 16.0], [2, 2]).unwrap();
+        let outputs = CompiledGraph::compile(&decoded)
+            .unwrap()
+            .run(&[input])
+            .unwrap();
+        for (actual, expected) in outputs[0].as_f64_vec().iter().zip([1.0, 4.0, 9.0, 16.0]) {
+            assert!((actual - expected).abs() < 1e-12);
+        }
+        assert_eq!(outputs[1].as_f64_vec(), vec![1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(outputs[3].shape().dims(), &[4]);
+
+        let onnx = export_onnx_protobuf(&graph).unwrap();
+        for expected in [
+            b"Exp".as_slice(),
+            b"Log".as_slice(),
+            b"Sqrt".as_slice(),
+            b"Tanh".as_slice(),
+            b"Reshape".as_slice(),
+            b"__rustorch_reshape_shape_".as_slice(),
+        ] {
+            assert!(onnx
+                .windows(expected.len())
+                .any(|window| window == expected));
+        }
     }
 
     #[test]

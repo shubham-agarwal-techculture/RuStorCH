@@ -820,6 +820,42 @@ impl CooTensor {
             .sum()
     }
 
+    fn values_vec(&self) -> Result<Vec<f64>> {
+        (0..self.values.len())
+            .map(|index| {
+                self.values.scalar_f64(index).ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::InternalInvariant,
+                        "COO value storage is inconsistent",
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// Reduces one matrix axis and returns a dense vector.
+    pub fn sum_dim(&self, dim: usize) -> Result<Tensor> {
+        if dim > 1 {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "COO reduction dimension must be 0 or 1",
+            ));
+        }
+        let output_len = self.shape.dims()[1 - dim];
+        let mut values = vec![0.0; output_len];
+        for (index, (&row, &column)) in self.rows().iter().zip(self.columns()).enumerate() {
+            let output_index = if dim == 0 { column } else { row };
+            values[output_index] += self.values.scalar_f64(index).ok_or_else(|| {
+                Error::new(
+                    ErrorKind::InternalInvariant,
+                    "COO value storage is inconsistent",
+                )
+            })?;
+        }
+        let storage = storage_from_f64_vec(self.dtype(), &mut values)?;
+        Tensor::from_storage(storage, Shape::new(vec![output_len])?)
+    }
+
     /// Converts the COO tensor to compressed sparse row storage.
     pub fn to_csr(&self) -> Result<CsrTensor> {
         CsrTensor::from_coo(self)
@@ -921,6 +957,11 @@ impl CsrTensor {
         &self.column_indices
     }
 
+    /// Returns stored values as `f64` for inspection and serialization.
+    pub fn values(&self) -> Result<Vec<f64>> {
+        self.to_coo()?.values_vec()
+    }
+
     /// Returns the number of stored entries.
     #[must_use]
     pub fn nnz(&self) -> usize {
@@ -964,6 +1005,94 @@ impl CsrTensor {
     /// Multiplies the CSR tensor by a dense rank-2 tensor.
     pub fn matmul(&self, rhs: &Tensor) -> Result<Tensor> {
         self.to_coo()?.matmul(rhs)
+    }
+
+    /// Multiplies CSR structure using differentiable values and a dense matrix.
+    ///
+    /// The caller supplies the values tensor in CSR storage order. Gradients
+    /// accumulate into this dense one-dimensional values tensor and `rhs`.
+    pub fn matmul_with_values(&self, values: &Tensor, rhs: &Tensor) -> Result<Tensor> {
+        let rows = self.shape.dims()[0];
+        let columns = self.shape.dims()[1];
+        if values.shape.dims() != [self.nnz()] {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "CSR values tensor must be one-dimensional and match nnz",
+            ));
+        }
+        if values.dtype() != self.dtype() {
+            return Err(Error::new(
+                ErrorKind::DtypeMismatch,
+                "CSR values tensor dtype must match the sparse matrix dtype",
+            ));
+        }
+        if rhs.shape.rank() != 2 || rhs.shape.dims()[0] != columns {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "CSR matmul requires a dense right operand with matching inner dimension",
+            ));
+        }
+        if rhs.dtype() != self.dtype() {
+            return Err(Error::new(
+                ErrorKind::DtypeMismatch,
+                "CSR values and dense right operand dtypes must match",
+            ));
+        }
+
+        let output_columns = rhs.shape.dims()[1];
+        if rows == 0 {
+            return Tensor::zeros(
+                [rows, output_columns],
+                TensorOptions::with_dtype(self.dtype()),
+            );
+        }
+        let selected_rhs = rhs.index_select(0, &self.column_indices)?;
+        let weighted_rhs = values.reshape([self.nnz(), 1])?.mul(&selected_rhs)?;
+        let mut row_results = Vec::with_capacity(rows);
+        for row in 0..rows {
+            let positions =
+                (self.row_pointers[row]..self.row_pointers[row + 1]).collect::<Vec<_>>();
+            let row_values = weighted_rhs.index_select(0, &positions)?;
+            row_results.push(row_values.sum_dim(0, false)?);
+        }
+        Tensor::stack(&row_results, 0)
+    }
+
+    /// Returns the sum of all stored values.
+    pub fn sum(&self) -> f64 {
+        (0..self.values.len())
+            .filter_map(|index| self.values.scalar_f64(index))
+            .sum()
+    }
+
+    /// Reduces one matrix axis and returns a dense vector.
+    pub fn sum_dim(&self, dim: usize) -> Result<Tensor> {
+        self.to_coo()?.sum_dim(dim)
+    }
+
+    /// Transposes the matrix and returns CSC storage.
+    pub fn transpose(&self) -> Result<CscTensor> {
+        CscTensor::from_coo(&transpose_coo(&self.to_coo()?)?)
+    }
+
+    /// Adds another CSR matrix while retaining sparse storage.
+    pub fn add(&self, rhs: &Self) -> Result<Self> {
+        Self::from_coo(&sparse_binary_coo(&self.to_coo()?, &rhs.to_coo()?, false)?)
+    }
+
+    /// Multiplies another CSR matrix elementwise while retaining sparse storage.
+    pub fn mul(&self, rhs: &Self) -> Result<Self> {
+        Self::from_coo(&sparse_binary_coo(&self.to_coo()?, &rhs.to_coo()?, true)?)
+    }
+
+    /// Adds a dense matrix and returns a dense result.
+    pub fn add_dense(&self, rhs: &Tensor) -> Result<Tensor> {
+        self.to_dense()?.add(rhs)
+    }
+
+    /// Multiplies a dense matrix elementwise and returns a dense result.
+    pub fn mul_dense(&self, rhs: &Tensor) -> Result<Tensor> {
+        self.to_dense()?.mul(rhs)
     }
 }
 
@@ -1079,6 +1208,11 @@ impl CscTensor {
         &self.row_indices
     }
 
+    /// Returns stored values as `f64` for inspection and serialization.
+    pub fn values(&self) -> Result<Vec<f64>> {
+        self.to_coo()?.values_vec()
+    }
+
     /// Returns the number of stored entries.
     #[must_use]
     pub fn nnz(&self) -> usize {
@@ -1119,6 +1253,121 @@ impl CscTensor {
     /// Multiplies the CSC tensor by a dense rank-2 tensor.
     pub fn matmul(&self, rhs: &Tensor) -> Result<Tensor> {
         self.to_coo()?.matmul(rhs)
+    }
+
+    /// Returns the sum of all stored values.
+    pub fn sum(&self) -> f64 {
+        (0..self.values.len())
+            .filter_map(|index| self.values.scalar_f64(index))
+            .sum()
+    }
+
+    /// Reduces one matrix axis and returns a dense vector.
+    pub fn sum_dim(&self, dim: usize) -> Result<Tensor> {
+        self.to_coo()?.sum_dim(dim)
+    }
+
+    /// Transposes the matrix and returns CSR storage.
+    pub fn transpose(&self) -> Result<CsrTensor> {
+        CsrTensor::from_coo(&transpose_coo(&self.to_coo()?)?)
+    }
+
+    /// Adds another CSC matrix while retaining sparse storage.
+    pub fn add(&self, rhs: &Self) -> Result<Self> {
+        Self::from_coo(&sparse_binary_coo(&self.to_coo()?, &rhs.to_coo()?, false)?)
+    }
+
+    /// Multiplies another CSC matrix elementwise while retaining sparse storage.
+    pub fn mul(&self, rhs: &Self) -> Result<Self> {
+        Self::from_coo(&sparse_binary_coo(&self.to_coo()?, &rhs.to_coo()?, true)?)
+    }
+
+    /// Adds a dense matrix and returns a dense result.
+    pub fn add_dense(&self, rhs: &Tensor) -> Result<Tensor> {
+        self.to_dense()?.add(rhs)
+    }
+
+    /// Multiplies a dense matrix elementwise and returns a dense result.
+    pub fn mul_dense(&self, rhs: &Tensor) -> Result<Tensor> {
+        self.to_dense()?.mul(rhs)
+    }
+}
+
+fn transpose_coo(coo: &CooTensor) -> Result<CooTensor> {
+    CooTensor::new(
+        [coo.shape.dims()[1], coo.shape.dims()[0]],
+        &[coo.columns().to_vec(), coo.rows().to_vec()],
+        &coo.values_vec()?,
+        coo.dtype(),
+    )
+}
+
+fn sparse_binary_coo(lhs: &CooTensor, rhs: &CooTensor, multiply: bool) -> Result<CooTensor> {
+    if lhs.shape != rhs.shape {
+        return Err(Error::new(
+            ErrorKind::InvalidShape,
+            "sparse operands must have identical shapes",
+        ));
+    }
+    if lhs.dtype() != rhs.dtype() {
+        return Err(Error::new(
+            ErrorKind::DtypeMismatch,
+            "sparse operands must have identical dtypes",
+        ));
+    }
+    let mut left = lhs.clone();
+    let mut right = rhs.clone();
+    left.coalesce()?;
+    right.coalesce()?;
+    let mut entries = std::collections::BTreeMap::new();
+    for (index, (&row, &column)) in left.rows().iter().zip(left.columns()).enumerate() {
+        entries.insert(
+            (row, column),
+            left.values.scalar_f64(index).ok_or_else(|| {
+                Error::new(
+                    ErrorKind::InternalInvariant,
+                    "sparse value storage is inconsistent",
+                )
+            })?,
+        );
+    }
+    if multiply {
+        let mut rows = Vec::new();
+        let mut columns = Vec::new();
+        let mut values = Vec::new();
+        for (index, (&row, &column)) in right.rows().iter().zip(right.columns()).enumerate() {
+            if let Some(left_value) = entries.get(&(row, column)) {
+                rows.push(row);
+                columns.push(column);
+                values.push(
+                    left_value
+                        * right.values.scalar_f64(index).ok_or_else(|| {
+                            Error::new(
+                                ErrorKind::InternalInvariant,
+                                "sparse value storage is inconsistent",
+                            )
+                        })?,
+                );
+            }
+        }
+        CooTensor::new(lhs.shape.clone(), &[rows, columns], &values, lhs.dtype())
+    } else {
+        for (index, (&row, &column)) in right.rows().iter().zip(right.columns()).enumerate() {
+            let value = right.values.scalar_f64(index).ok_or_else(|| {
+                Error::new(
+                    ErrorKind::InternalInvariant,
+                    "sparse value storage is inconsistent",
+                )
+            })?;
+            *entries.entry((row, column)).or_insert(0.0) += value;
+        }
+        let (mut rows, mut columns, mut values) = (Vec::new(), Vec::new(), Vec::new());
+        for ((row, column), value) in entries {
+            rows.push(row);
+            columns.push(column);
+            values.push(value);
+        }
+        CooTensor::new(lhs.shape.clone(), &[rows, columns], &values, lhs.dtype())
     }
 }
 
@@ -1229,26 +1478,123 @@ impl QuantizedTensor {
     }
 
     /// Dequantizes storage to the configured floating-point dtype.
-    ///
-    /// # Errors
-    /// Returns an error for unsupported per-channel or storage metadata.
     pub fn dequantize(&self) -> Result<Tensor> {
-        if self.metadata.scales.len() != 1 {
-            return Err(Error::new(
-                ErrorKind::InvalidShape,
-                "per-channel dequantization is not implemented in this phase",
-            ));
-        }
-        let scale = self.metadata.scales[0];
-        let zero_point = self.metadata.zero_points[0] as f64;
+        validate_quantization_metadata(&self.shape, &self.metadata)?;
         let mut values = Vec::with_capacity(self.storage.len());
         for index in 0..self.storage.len() {
             let quantized = self.storage.scalar_f64(index).unwrap_or(0.0);
-            values.push((quantized - zero_point) * scale);
+            let (scale, zero_point) = quantization_parameters(&self.shape, &self.metadata, index)?;
+            values.push((quantized - zero_point as f64) * scale);
         }
         let storage = storage_from_f64_vec(self.metadata.dequantized_dtype, &mut values)?;
         Tensor::from_storage(storage, self.shape.clone())
     }
+}
+
+fn validate_quantization_metadata(
+    shape: &Shape,
+    metadata: &rustorch_core::QuantizedMetadata,
+) -> Result<()> {
+    let is_per_channel = matches!(
+        metadata.scheme,
+        rustorch_core::QuantizationScheme::PerChannelAffine
+            | rustorch_core::QuantizationScheme::PerChannelSymmetric
+    );
+    if metadata.scales.is_empty()
+        || metadata.scales.len() != metadata.zero_points.len()
+        || metadata
+            .scales
+            .iter()
+            .any(|scale| !scale.is_finite() || *scale <= 0.0)
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidShape,
+            "quantization metadata has invalid scales or zero points",
+        ));
+    }
+    match (is_per_channel, metadata.axis) {
+        (true, Some(axis)) if axis < shape.rank() => {
+            if metadata.scales.len() != shape.dims()[axis] {
+                return Err(Error::new(
+                    ErrorKind::InvalidShape,
+                    "per-channel metadata length must match the selected tensor axis",
+                ));
+            }
+        }
+        (false, None) if metadata.scales.len() == 1 => {}
+        _ => {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "quantization scheme and axis metadata are inconsistent",
+            ));
+        }
+    }
+    if matches!(
+        metadata.scheme,
+        rustorch_core::QuantizationScheme::PerTensorSymmetric
+            | rustorch_core::QuantizationScheme::PerChannelSymmetric
+    ) && metadata
+        .zero_points
+        .iter()
+        .any(|zero_point| *zero_point != 0)
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidShape,
+            "symmetric quantization requires zero points of zero",
+        ));
+    }
+    let (minimum, maximum) = match metadata.quantized_dtype {
+        DType::Int8 => (-128i64, 127i64),
+        DType::UInt8 => (0i64, 255i64),
+        _ => {
+            return Err(Error::new(
+                ErrorKind::UnsupportedDtype,
+                "quantized storage is limited to int8 and uint8",
+            ));
+        }
+    };
+    if metadata
+        .zero_points
+        .iter()
+        .any(|zero_point| *zero_point < minimum || *zero_point > maximum)
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidShape,
+            "quantized zero point is outside the storage dtype range",
+        ));
+    }
+    Ok(())
+}
+
+fn quantization_parameters(
+    shape: &Shape,
+    metadata: &rustorch_core::QuantizedMetadata,
+    flat_index: usize,
+) -> Result<(f64, i64)> {
+    let channel = if let Some(axis) = metadata.axis {
+        let stride = shape.dims()[axis + 1..]
+            .iter()
+            .try_fold(1usize, |stride, dimension| stride.checked_mul(*dimension))
+            .ok_or_else(|| {
+                Error::new(ErrorKind::InvalidShape, "quantization axis stride overflow")
+            })?;
+        (flat_index / stride) % shape.dims()[axis]
+    } else {
+        0
+    };
+    let scale = *metadata.scales.get(channel).ok_or_else(|| {
+        Error::new(
+            ErrorKind::InvalidShape,
+            "quantization channel index is out of range",
+        )
+    })?;
+    let zero_point = *metadata.zero_points.get(channel).ok_or_else(|| {
+        Error::new(
+            ErrorKind::InvalidShape,
+            "quantization zero-point index is out of range",
+        )
+    })?;
+    Ok((scale, zero_point))
 }
 
 impl Tensor {
@@ -2113,36 +2459,24 @@ impl Tensor {
         Self::from_storage(storage, self.shape.clone())
     }
 
-    /// Quantizes a float tensor using a single scale and zero point.
+    /// Quantizes a float tensor using per-tensor or per-channel metadata.
     ///
     /// # Errors
-    /// Returns an error for non-floating input, unsupported per-channel metadata,
-    /// or unsupported quantized dtypes.
+    /// Returns an error for non-floating input or invalid/unsupported metadata.
     pub fn quantize(&self, metadata: rustorch_core::QuantizedMetadata) -> Result<QuantizedTensor> {
-        if metadata.scales.len() != 1 || metadata.zero_points.len() != 1 {
-            return Err(Error::new(
-                ErrorKind::InvalidShape,
-                "per-channel quantization is not implemented in this phase",
-            ));
-        }
-        if metadata.axis.is_some() {
-            return Err(Error::new(
-                ErrorKind::UnsupportedDtype,
-                "per-channel quantization is not implemented in this phase",
-            ));
-        }
         if !self.dtype().is_float() {
             return Err(Error::new(
                 ErrorKind::DtypeMismatch,
                 "quantization input must be a floating-point tensor",
             ));
         }
-        let scale = metadata.scales[0];
-        let zero_point = metadata.zero_points[0];
+        validate_quantization_metadata(&self.shape, &metadata)?;
         let mut values = Vec::with_capacity(self.numel());
         match metadata.quantized_dtype {
             DType::Int8 => {
-                for value in self.as_f64_vec() {
+                for (index, value) in self.as_f64_vec().into_iter().enumerate() {
+                    let (scale, zero_point) =
+                        quantization_parameters(&self.shape, &metadata, index)?;
                     let quantized = (value / scale).round() + zero_point as f64;
                     values.push(Scalar::Int(quantized.clamp(-128.0, 127.0) as i64));
                 }
@@ -2153,7 +2487,9 @@ impl Tensor {
                 QuantizedTensor::from_storage(storage, self.shape.clone(), metadata)
             }
             DType::UInt8 => {
-                for value in self.as_f64_vec() {
+                for (index, value) in self.as_f64_vec().into_iter().enumerate() {
+                    let (scale, zero_point) =
+                        quantization_parameters(&self.shape, &metadata, index)?;
                     let quantized = (value / scale).round() + zero_point as f64;
                     values.push(Scalar::UInt(quantized.clamp(0.0, 255.0) as u64));
                 }
@@ -4707,6 +5043,65 @@ mod tests {
             csc.matmul(&rhs).unwrap().as_f64_vec(),
             vec![20.0, 21.0, 5.0]
         );
+        let differentiable_values = Tensor::from_slice_f64(&[2.0, 4.0, 7.0, 5.0], [4])
+            .unwrap()
+            .requires_grad_(true)
+            .unwrap();
+        let differentiable_rhs = rhs.clone().requires_grad_(true).unwrap();
+        let output = csr
+            .matmul_with_values(&differentiable_values, &differentiable_rhs)
+            .unwrap();
+        output
+            .sum_dim(0, false)
+            .unwrap()
+            .sum_dim(0, false)
+            .unwrap()
+            .backward()
+            .unwrap();
+        assert_eq!(
+            differentiable_values.grad().unwrap().as_f64_vec(),
+            vec![2.0, 4.0, 3.0, 1.0]
+        );
+        assert_eq!(
+            differentiable_rhs.grad().unwrap().as_f64_vec(),
+            vec![5.0, 2.0, 7.0, 4.0]
+        );
+
+        let other = CooTensor::new(
+            [3, 4],
+            &[vec![0, 0, 2], vec![3, 2, 0]],
+            &[1.0, 2.0, 3.0],
+            DType::Float64,
+        )
+        .unwrap()
+        .to_csr()
+        .unwrap();
+        let added = csr.add(&other).unwrap();
+        let multiplied = csr.mul(&other).unwrap();
+        assert_eq!(
+            added.to_dense().unwrap().as_f64_vec(),
+            vec![0.0, 2.0, 2.0, 5.0, 0.0, 0.0, 7.0, 0.0, 8.0, 0.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            multiplied.to_dense().unwrap().as_f64_vec(),
+            vec![0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 0.0, 15.0, 0.0, 0.0, 0.0]
+        );
+        assert_eq!(csr.sum(), 18.0);
+        assert_eq!(
+            csr.sum_dim(0).unwrap().as_f64_vec(),
+            vec![5.0, 2.0, 7.0, 4.0]
+        );
+        assert_eq!(csr.sum_dim(1).unwrap().as_f64_vec(), vec![6.0, 7.0, 5.0]);
+        assert_eq!(
+            csr.transpose().unwrap().to_dense().unwrap().as_f64_vec(),
+            vec![0.0, 0.0, 5.0, 2.0, 0.0, 0.0, 0.0, 7.0, 0.0, 4.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            csr.add_dense(&Tensor::from_slice_f64(&[1.0; 12], [3, 4]).unwrap())
+                .unwrap()
+                .as_f64_vec(),
+            vec![1.0, 3.0, 1.0, 5.0, 1.0, 1.0, 8.0, 1.0, 6.0, 1.0, 1.0, 1.0]
+        );
     }
 
     #[test]
@@ -4744,6 +5139,30 @@ mod tests {
         let dequantized = quantized.dequantize().unwrap();
         assert_eq!(dequantized.dtype(), DType::Float32);
         assert_eq!(dequantized.as_f64_vec(), vec![-1.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn quantized_tensor_round_trips_per_channel() {
+        let tensor = Tensor::from_slice_f64(&[-1.0, 0.0, 1.1, 2.0, -2.0, 5.0], [2, 3]).unwrap();
+        let metadata = rustorch_core::QuantizedMetadata::per_channel(
+            rustorch_core::QuantizationScheme::PerChannelSymmetric,
+            vec![0.5, 1.0, 2.0],
+            vec![0, 0, 0],
+            1,
+            DType::Int8,
+            DType::Float64,
+        )
+        .unwrap();
+        let quantized = tensor.quantize(metadata.clone()).unwrap();
+        assert_eq!(quantized.int_values(), vec![-2, 0, 1, 4, -2, 3]);
+        assert_eq!(
+            quantized.dequantize().unwrap().as_f64_vec(),
+            vec![-1.0, 0.0, 2.0, 2.0, -2.0, 6.0]
+        );
+        assert_eq!(
+            tensor.fake_quantize(metadata).unwrap().as_f64_vec(),
+            vec![-1.0, 0.0, 2.0, 2.0, -2.0, 6.0]
+        );
     }
 
     #[test]

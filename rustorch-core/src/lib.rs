@@ -217,6 +217,68 @@ impl QuantizedMetadata {
             axis: None,
         })
     }
+
+    /// Creates validated per-channel quantization metadata.
+    pub fn per_channel(
+        scheme: QuantizationScheme,
+        scales: Vec<f64>,
+        zero_points: Vec<i64>,
+        axis: usize,
+        quantized_dtype: DType,
+        dequantized_dtype: DType,
+    ) -> Result<Self> {
+        if !matches!(
+            scheme,
+            QuantizationScheme::PerChannelAffine | QuantizationScheme::PerChannelSymmetric
+        ) {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "per-channel metadata requires a per-channel scheme",
+            ));
+        }
+        if scales.is_empty()
+            || scales.len() != zero_points.len()
+            || scales
+                .iter()
+                .any(|scale| !scale.is_finite() || *scale <= 0.0)
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "per-channel scales and zero points must have matching nonempty lengths",
+            ));
+        }
+        if matches!(scheme, QuantizationScheme::PerChannelSymmetric)
+            && zero_points.iter().any(|zero_point| *zero_point != 0)
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "symmetric quantization requires all zero points to be zero",
+            ));
+        }
+        validate_quantized_dtype(quantized_dtype)?;
+        let (minimum, maximum) = match quantized_dtype {
+            DType::Int8 => (-128i64, 127i64),
+            DType::UInt8 => (0i64, 255i64),
+            _ => unreachable!("validate_quantized_dtype already checked the dtype"),
+        };
+        if zero_points
+            .iter()
+            .any(|zero_point| *zero_point < minimum || *zero_point > maximum)
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidShape,
+                "quantized zero point is outside the storage dtype range",
+            ));
+        }
+        Ok(Self {
+            scheme,
+            scales,
+            zero_points,
+            quantized_dtype,
+            dequantized_dtype,
+            axis: Some(axis),
+        })
+    }
 }
 
 fn validate_quantized_dtype(dtype: DType) -> Result<()> {

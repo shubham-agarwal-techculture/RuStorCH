@@ -71,8 +71,9 @@ The following remain materially incomplete:
 - CSR/CSC, sparse autograd, complex, float8, and mixed-precision dispatch;
 - quantized training and kernels;
 - broad graph capture and optimization;
-- TCP/shared-memory process groups, accelerator collectives, DDP, and distributed
-  checkpointing (in-process blocking collectives are now implemented);
+- shared-memory process groups, accelerator collectives, DDP, and distributed
+  checkpointing (in-process collectives and bounded TCP barrier/all-reduce are
+  implemented);
 - measured profiling and benchmark infrastructure;
 - machine-readable and reproducible PyTorch differential coverage.
 
@@ -694,47 +695,51 @@ Complete:
 ### G1. CSR/CSC
 
 Implemented subset: validated CSR/CSC storage (sorted minor indices), COO
-conversion with duplicate coalescing, dense conversion, and sparse-by-dense
-matrix multiplication. Direct compressed constructors accept repeated sorted
-indices; COO conversions coalesce duplicates. Sparse autograd, sparse/dense
-arithmetic, reductions, transpose, and serialization remain unimplemented.
+conversion with duplicate coalescing, dense conversion, sparse-by-dense matrix
+multiplication, same-format sparse addition and elementwise multiplication,
+dense-result sparse/dense arithmetic, reductions, transpose, and bounded
+versioned serialization. Direct compressed constructors accept repeated sorted
+indices; COO conversions coalesce duplicates.
 
-Implement:
+Completed for the CPU subset:
 
-- pointer/index validation;
-- COO conversion;
-- coalesce;
-- sorted index policy;
-- CSR/CSC matmul;
-- sparse/dense arithmetic;
-- sparse reductions;
-- sparse transpose;
-- sparse serialization.
+- pointer/index validation and sorted minor-index enforcement;
+- COO conversion with duplicate coalescing;
+- CSR/CSC by dense rank-2 matmul;
+- same-format sparse add and elementwise multiply;
+- dense-result sparse/dense arithmetic;
+- full and axis reductions;
+- CSR/CSC transpose;
+- bounded versioned CSR/CSC serialization.
+
+Compressed major dimensions and stored entries are capped at one million;
+serialized payloads also cap each matrix dimension. Compressed constructors
+permit repeated sorted minor indices.
 
 ### G2. Sparse Autograd
 
-Implement or explicitly document:
+The CSR-by-dense matmul supports first-order autograd when callers pass a
+differentiable one-dimensional values tensor in CSR storage order. Gradients are
+dense with respect to the stored values and dense right operand. CSC matmul,
+sparse elementwise autograd, sparse-layout gradients, higher-order sparse
+gradients, and leaf/non-leaf sparse accumulation remain unimplemented.
 
-- sparse gradient layout;
-- sparse matmul backward;
-- sparse elementwise backward;
-- leaf/non-leaf accumulation;
-- no-grad/detach behavior.
+Remaining implementation requirements:
+
+- gradients directly represented in sparse layout;
+- CSC and sparse elementwise backward;
+- higher-order sparse gradients;
+- sparse leaf/non-leaf gradient accumulation semantics.
 
 ### G3. Quantization
 
-Implement:
+Implemented subset: per-tensor and per-channel affine/symmetric metadata,
+quantize/dequantize, and inference-style fake quantization. Fake quantization
+currently does not provide a straight-through autograd estimator.
 
-- per-channel affine/symmetric metadata;
-- quantize/dequantize;
-- fake quantization;
-- observers;
-- static/dynamic quantization;
-- quantized linear;
-- quantized convolution;
-- quantized autograd or explicit non-grad status;
-- quantized state dict;
-- quantized kernels.
+Remaining: observers, calibration-driven static/dynamic quantization, quantized
+linear/convolution kernels, explicit quantized autograd policy, and quantized
+state-dict support.
 
 ### G4. Complex
 
@@ -825,9 +830,13 @@ Implement:
 
 ### H4. ONNX
 
-Implement:
+Implemented subset: ModelProto protobuf export for the graph IR operators,
+including Exp, Log, Sqrt, Tanh, and Reshape with an int64 shape initializer.
+The existing float32/float64 constant initializer support remains bounded.
 
-- real operator coverage;
+Remaining:
+
+- broader real-world operator coverage and dtype initializers;
 - ModelProto and metadata validation;
 - initializers;
 - input/output shape inference;
@@ -863,33 +872,37 @@ Implement:
 
 ### I1. Distributed Contracts
 
-Implement:
+Implemented: rank/world/group metadata, timeout validation, explicit transport
+selection, a TCP coordinator rendezvous, and listener health checks.
 
-- rank/world/group APIs;
-- rendezvous;
-- timeout;
-- health;
-- transport selection;
+Remaining:
+
 - cancellation;
-- backend capability discovery.
+- broader backend capability discovery.
 
 ### I2. CPU Transports
 
-Implement:
+Implemented: bounded TCP client/server framing, checksum and length validation,
+rank/world checks, CPU float all-reduce and barrier, operation mismatch
+propagation, and timeouts. The coordinator is designed for trusted networks;
+authentication and encryption are not provided.
+
+Remaining:
 
 - shared-memory transport;
-- TCP transport;
-- bounded protocol framing;
-- checksum/length validation;
-- endpoint/rank validation;
-- resource limits.
+- reusable authenticated transport security;
+- expanded cross-process failure recovery and coordinator health reporting.
 
 ### I3. Collectives
 
-Implement:
+Implemented for in-process and TCP CPU transports:
 
 - barrier;
-- all-reduce;
+- all-reduce sum and mean;
+- timeout, shape/dtype mismatch and operation mismatch reporting.
+
+Remaining:
+
 - broadcast;
 - gather;
 - scatter;
@@ -902,15 +915,15 @@ Implement:
 
 ### I4. Distributed Training
 
-Implement:
+Implemented: an explicit CPU DDP wrapper forwards Module APIs and synchronizes
+gradients by sum/mean over in-process or TCP groups. Missing local gradients
+contribute zero. Synchronization is a caller-invoked step after backward.
 
-- distributed sampler;
-- DDP wrapper;
-- gradient buckets;
-- average/sum policy;
-- gradient hooks;
+Remaining:
+
+- automatic post-backward hooks and gradient buckets;
 - compression;
-- unused parameter policy;
+- advanced unused-parameter detection;
 - optimizer state;
 - mixed/dense/sparse policy.
 

@@ -3,7 +3,7 @@
 #![allow(clippy::pedantic)]
 
 use rustorch_core::{DType, Error, ErrorKind, Result, Shape, Status, TensorOptions};
-use rustorch_tensor::Tensor;
+use rustorch_tensor::{CscTensor, CsrTensor, Tensor};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -11,11 +11,23 @@ use std::path::Path;
 
 const TENSOR_MAGIC: &[u8; 8] = b"RUSTOR5\0";
 const CHECKPOINT_MAGIC: &[u8; 8] = b"RCHK5\0\0\0";
+const SPARSE_MAGIC: &[u8; 8] = b"RSPRS1\0\0";
 const FORMAT_MAJOR: u16 = 1;
 const FORMAT_MINOR: u16 = 0;
 const MAX_ENTRIES: usize = 4096;
 const MAX_TENSOR_ELEMENTS: usize = 100_000_000;
 const MAX_FORMAT_BYTES: usize = 512 * 1024 * 1024;
+const MAX_SPARSE_ENTRIES: usize = 1_000_000;
+const MAX_SPARSE_MAJOR_SIZE: usize = 1_000_000;
+
+/// A compressed sparse matrix restored from the sparse serialization format.
+#[derive(Debug, Clone)]
+pub enum SparseTensor {
+    /// Compressed sparse row format.
+    Csr(CsrTensor),
+    /// Compressed sparse column format.
+    Csc(CscTensor),
+}
 
 /// Serialization format status.
 #[must_use]
@@ -333,6 +345,154 @@ pub fn tensor_from_bytes(input: &[u8]) -> Result<Tensor> {
         return Err(malformed("trailing tensor data"));
     }
     Ok(tensor)
+}
+
+/// Serializes a CSR or CSC matrix with bounded, versioned binary encoding.
+pub fn sparse_tensor_to_bytes(tensor: &SparseTensor) -> Result<Vec<u8>> {
+    let (format, shape, dtype, pointers, indices, values) = match tensor {
+        SparseTensor::Csr(value) => (
+            1_u8,
+            value.shape(),
+            value.dtype(),
+            value.row_pointers(),
+            value.column_indices(),
+            value.values()?,
+        ),
+        SparseTensor::Csc(value) => (
+            2_u8,
+            value.shape(),
+            value.dtype(),
+            value.column_pointers(),
+            value.row_indices(),
+            value.values()?,
+        ),
+    };
+    if shape.dims().len() != 2
+        || shape
+            .dims()
+            .iter()
+            .any(|dimension| *dimension > MAX_SPARSE_MAJOR_SIZE)
+        || values.len() > MAX_SPARSE_ENTRIES
+        || pointers.len() > MAX_SPARSE_MAJOR_SIZE + 1
+        || indices.len() != values.len()
+    {
+        return Err(malformed("sparse tensor exceeds format limits"));
+    }
+
+    let mut output = SPARSE_MAGIC.to_vec();
+    push_u16(&mut output, FORMAT_MAJOR);
+    push_u16(&mut output, FORMAT_MINOR);
+    output.push(format);
+    push_u32(&mut output, dtype_id(dtype));
+    for &dimension in shape.dims() {
+        push_u64(
+            &mut output,
+            u64::try_from(dimension).map_err(|_| malformed("sparse dimension overflow"))?,
+        );
+    }
+    push_u64(
+        &mut output,
+        u64::try_from(pointers.len()).map_err(|_| malformed("pointer count overflow"))?,
+    );
+    for pointer in pointers {
+        push_u64(
+            &mut output,
+            u64::try_from(*pointer).map_err(|_| malformed("pointer value overflow"))?,
+        );
+    }
+    push_u64(
+        &mut output,
+        u64::try_from(indices.len()).map_err(|_| malformed("index count overflow"))?,
+    );
+    for index in indices {
+        push_u64(
+            &mut output,
+            u64::try_from(*index).map_err(|_| malformed("sparse index overflow"))?,
+        );
+    }
+    push_u64(
+        &mut output,
+        u64::try_from(values.len()).map_err(|_| malformed("value count overflow"))?,
+    );
+    for value in values {
+        output.extend_from_slice(&value.to_le_bytes());
+    }
+    if output.len() > MAX_FORMAT_BYTES {
+        return Err(malformed("sparse tensor exceeds format size limit"));
+    }
+    Ok(output)
+}
+
+/// Deserializes and validates a bounded CSR or CSC sparse matrix.
+pub fn sparse_tensor_from_bytes(input: &[u8]) -> Result<SparseTensor> {
+    if input.len() > MAX_FORMAT_BYTES || input.get(..8) != Some(SPARSE_MAGIC) {
+        return Err(malformed("invalid or oversized sparse tensor format"));
+    }
+    let mut offset = 8;
+    if take_u16(input, &mut offset)? != FORMAT_MAJOR {
+        return Err(malformed("unsupported sparse format major version"));
+    }
+    if take_u16(input, &mut offset)? > FORMAT_MINOR {
+        return Err(malformed("unsupported sparse format minor version"));
+    }
+    let format = *input
+        .get(offset)
+        .ok_or_else(|| malformed("missing sparse format tag"))?;
+    offset += 1;
+    let dtype = dtype_from_id(take_u32(input, &mut offset)?)?;
+    let rows = checked_usize(take_u64(input, &mut offset)?, "invalid sparse row count")?;
+    let columns = checked_usize(take_u64(input, &mut offset)?, "invalid sparse column count")?;
+    if rows > MAX_SPARSE_MAJOR_SIZE || columns > MAX_SPARSE_MAJOR_SIZE {
+        return Err(malformed("sparse dimensions exceed format limits"));
+    }
+    let pointer_count = checked_usize(
+        take_u64(input, &mut offset)?,
+        "invalid sparse pointer count",
+    )?;
+    if pointer_count > MAX_SPARSE_MAJOR_SIZE + 1 {
+        return Err(malformed("sparse pointer count exceeds limit"));
+    }
+    let mut pointers = Vec::with_capacity(pointer_count);
+    for _ in 0..pointer_count {
+        pointers.push(checked_usize(
+            take_u64(input, &mut offset)?,
+            "invalid sparse pointer",
+        )?);
+    }
+    let index_count = checked_usize(take_u64(input, &mut offset)?, "invalid sparse index count")?;
+    if index_count > MAX_SPARSE_ENTRIES {
+        return Err(malformed("sparse entry count exceeds limit"));
+    }
+    let mut indices = Vec::with_capacity(index_count);
+    for _ in 0..index_count {
+        indices.push(checked_usize(
+            take_u64(input, &mut offset)?,
+            "invalid sparse index",
+        )?);
+    }
+    let value_count = checked_usize(take_u64(input, &mut offset)?, "invalid sparse value count")?;
+    if value_count != index_count {
+        return Err(malformed("sparse index and value counts differ"));
+    }
+    let mut values = Vec::with_capacity(value_count);
+    for _ in 0..value_count {
+        let bytes: [u8; 8] = take_bytes(input, &mut offset, 8)?
+            .try_into()
+            .map_err(|_| malformed("invalid sparse value"))?;
+        values.push(f64::from_le_bytes(bytes));
+    }
+    if offset != input.len() {
+        return Err(malformed("trailing sparse tensor data"));
+    }
+    match format {
+        1 => CsrTensor::new([rows, columns], pointers, indices, values, dtype)
+            .map(SparseTensor::Csr)
+            .map_err(|_| malformed("invalid CSR tensor payload")),
+        2 => CscTensor::new([rows, columns], pointers, indices, values, dtype)
+            .map(SparseTensor::Csc)
+            .map_err(|_| malformed("invalid CSC tensor payload")),
+        _ => Err(malformed("unknown sparse tensor format tag")),
+    }
 }
 
 /// Saves one tensor atomically.
@@ -1092,6 +1252,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
     use rustorch_core::DType;
+    use rustorch_tensor::CooTensor;
 
     fn test_path(extension: &str) -> std::path::PathBuf {
         let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1122,6 +1283,42 @@ mod tests {
         let mut bytes = tensor_to_bytes(&tensor).unwrap();
         bytes.push(0);
         assert!(tensor_from_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn sparse_csr_and_csc_round_trip_with_validation() {
+        let coo = CooTensor::new(
+            [3, 4],
+            &[vec![0, 0, 2, 1], vec![3, 1, 0, 2]],
+            &[4.0, 2.0, 5.0, 7.0],
+            DType::Float64,
+        )
+        .unwrap();
+        let csr = coo.to_csr().unwrap();
+        let csc = coo.to_csc().unwrap();
+
+        for sparse in [SparseTensor::Csr(csr), SparseTensor::Csc(csc)] {
+            let bytes = sparse_tensor_to_bytes(&sparse).unwrap();
+            let restored = sparse_tensor_from_bytes(&bytes).unwrap();
+            match (sparse, restored) {
+                (SparseTensor::Csr(expected), SparseTensor::Csr(actual)) => {
+                    assert_eq!(actual.row_pointers(), expected.row_pointers());
+                    assert_eq!(actual.column_indices(), expected.column_indices());
+                    assert_eq!(actual.values().unwrap(), expected.values().unwrap());
+                }
+                (SparseTensor::Csc(expected), SparseTensor::Csc(actual)) => {
+                    assert_eq!(actual.column_pointers(), expected.column_pointers());
+                    assert_eq!(actual.row_indices(), expected.row_indices());
+                    assert_eq!(actual.values().unwrap(), expected.values().unwrap());
+                }
+                _ => panic!("sparse format changed during round trip"),
+            }
+        }
+
+        let mut malformed =
+            sparse_tensor_to_bytes(&SparseTensor::Csr(coo.to_csr().unwrap())).unwrap();
+        malformed.push(0);
+        assert!(sparse_tensor_from_bytes(&malformed).is_err());
     }
 
     #[test]
