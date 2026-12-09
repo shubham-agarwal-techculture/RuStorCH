@@ -9,8 +9,9 @@ repository.workspace = true
 [dependencies]
 rustorch-core.workspace = true
 rustorch-tensor.workspace = true
+cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "cuda-12010", "fallback-dynamic-loading"], optional = true }
 [features]
 default = []
-cuda = []
+cuda = ["dep:cudarc"]
 [lints]
 workspace = true

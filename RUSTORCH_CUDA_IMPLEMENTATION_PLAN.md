@@ -193,3 +193,20 @@ For each supported operation, test float32 at minimum on:
 
 Keep hardware tests in a separate CI lane marked by detected hardware. A
 passing compile-only job must never satisfy the native-support gate.
+
+## Initial implementation progress
+
+The first C1 slice is implemented: the optional `cuda` Cargo feature now uses
+`cudarc` 0.19.10 with its CUDA 12.1 (`cuda-12010`) driver bindings and fallback
+dynamic loading. `available_devices()` returns a typed result and `device()`
+validates the requested ordinal. CPU-only builds do not enable or load the
+binding. The crate reports no operation capabilities until actual native
+allocation and kernels exist.
+
+Validation in the current Windows environment: CUDA Toolkit 12.1 is installed,
+but `nvcuda.dll`, `nvidia-smi`, and an NVIDIA GPU are absent. Both default and
+`--features cuda` crate tests compile and pass; the feature-enabled test confirms
+the absent driver is reported as `DeviceUnavailable`. This is compile/runtime
+error-path validation only, not hardware support. Linux behavior, device
+enumeration on NVIDIA hardware, allocation, transfers, kernels, and cuBLAS have
+not yet been validated.
