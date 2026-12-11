@@ -210,3 +210,28 @@ the absent driver is reported as `DeviceUnavailable`. This is compile/runtime
 error-path validation only, not hardware support. Linux behavior, device
 enumeration on NVIDIA hardware, allocation, transfers, kernels, and cuBLAS have
 not yet been validated.
+
+The next C2 slice adds `CudaRuntime` and opaque byte-oriented `CudaBuffer`
+primitives behind the same feature. They provide zero-initialized allocation,
+host-to-device, device-to-host, same-runtime device-to-device copies, and
+explicit stream synchronization, with typed size/device/driver errors.
+Zero-byte buffers are supported without issuing a device allocation. These
+primitives are not yet integrated into `Tensor::Storage` or `Tensor::to_device`;
+the tensor crate still rejects CUDA devices, and capability reporting remains
+unavailable until dispatch uses these allocations. Hardware transfer,
+allocation-pressure, repeated-drop, and device-to-device tests are blocked on
+an NVIDIA driver and GPU.
+
+The umbrella crate's `cuda` feature forwards to `rustorch-cuda/cuda`, so
+enabling `rustorch/cuda` activates the optional driver binding rather than
+exposing only the software reference API.
+
+The first C3 kernel slice adds one NVRTC-compiled float32 pointwise kernel for
+Add, Sub, Mul, Div, Neg, and ReLU over contiguous, equal-length byte buffers.
+It validates float32 byte alignment, operand count/length, runtime ownership,
+and CUDA's u32 element-count limit before launch. The unsafe launch call is
+isolated behind a private wrapper whose argument types, byte bounds, and kernel
+signature are fixed together. CUDA 12.1 NVRTC successfully compiles the kernel
+source in this environment. Kernel execution and numerical comparisons remain
+unverified because no NVIDIA driver/GPU is present; these operations are not
+yet wired into `Tensor` or autograd.
