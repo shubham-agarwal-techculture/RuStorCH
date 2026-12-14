@@ -2,10 +2,13 @@
 
 ## Status and scope
 
-`rustorch-cuda` currently exposes a CPU-backed software reference runtime.
-`available_devices()` is empty and `device()` returns `DeviceUnavailable`.
-The tensor crate has no native CUDA allocation or dispatch path. This plan
-covers true NVIDIA execution, not software emulation.
+`rustorch-cuda` currently has an optional native CUDA driver context, device
+discovery, opaque byte buffers, synchronous copies, six float32 pointwise
+operators, and float32 sum reduction. Kernel source compiles with NVRTC, but
+actual kernel execution has not been validated because the current environment
+has no NVIDIA driver or GPU. The tensor crate still has no native CUDA
+allocation or dispatch path. This plan covers true NVIDIA execution, not
+software emulation.
 
 The first supported release should target one CUDA toolkit generation and a
 small, explicit set of NVIDIA architectures. Windows and Linux support must be
@@ -248,3 +251,8 @@ GEMM and Tensor/autograd dispatch are still outstanding.
 Pointwise/reduction buffer APIs define float32 payload bytes as little-endian,
 matching CUDA device representation; host fixtures must encode/decode with
 little-endian byte conversion rather than relying on host-native endianness.
+
+The user-facing status, setup requirements, API semantics, examples, errors,
+validation state, and release gates are documented in
+[docs/backends/cuda.md](./docs/backends/cuda.md). Keep that guide synchronized
+whenever public CUDA APIs or their support status change.

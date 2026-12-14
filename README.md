@@ -15,7 +15,8 @@ resolved.
 | Autograd | experimental |
 | Neural networks | experimental |
 | Data and serialization | unsupported |
-| CUDA and MPS | unsupported |
+| Native CUDA | experimental low-level buffers and float32 kernels; no Tensor dispatch |
+| Native MPS | unsupported |
 | Compiler | unsupported |
 | Distributed execution | unsupported |
 
@@ -23,7 +24,9 @@ resolved.
 
 - Rust stable with rustfmt and Clippy.
 - Python 3.11 or 3.12 for the optional pinned PyTorch reference environment.
-- Optional CUDA or MPS SDKs for accelerator differential tests.
+- Optional CUDA 12.1 toolkit, NVRTC, NVIDIA driver, and NVIDIA GPU for native
+  CUDA execution tests.
+- Optional macOS SDK and Apple hardware for native MPS work.
 
 ## Local build
 
@@ -36,8 +39,10 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo doc --workspace --no-deps
 ```
 
-GPU feature combinations require their platform SDK and should not be enabled
-without that SDK.
+The default workspace build does not enable native CUDA. The `cuda` feature
+requires CUDA Toolkit/NVRTC at runtime and an installed NVIDIA driver for
+device access. See the [native CUDA backend guide](./docs/backends/cuda.md)
+before enabling it. MPS requires a supported macOS environment.
 
 ## Reference environment
 
@@ -66,7 +71,10 @@ resolved. Phase 7 begins only after the Phase 6 sign-off gate is resolved.
 
 Phase 8 provides an experimental CPU Graph IR, trace, replay, serialization,
 ONNX protobuf export, C ABI, C++ RAII header, and software-reference CUDA/MPS
-lowering. Native accelerator runtimes remain unavailable until SDK/runtime
-integration is implemented.
+lowering. The CUDA crate now includes an experimental low-level native driver,
+buffer transfer, float32 pointwise, and sum-reduction slice; CUDA tensors,
+Tensor dispatch, autograd, and GEMM remain unavailable. For exact capabilities,
+setup, examples, validation, and limitations, see the
+[native CUDA backend guide](./docs/backends/cuda.md).
 For the dependency-ordered completion roadmap covering remaining earlier and
 later work, see [RUSTORCH_REMAINING_IMPLEMENTATION_PLAN.md](./RUSTORCH_REMAINING_IMPLEMENTATION_PLAN.md).
