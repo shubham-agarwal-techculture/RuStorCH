@@ -235,3 +235,16 @@ signature are fixed together. CUDA 12.1 NVRTC successfully compiles the kernel
 source in this environment. Kernel execution and numerical comparisons remain
 unverified because no NVIDIA driver/GPU is present; these operations are not
 yet wired into `Tensor` or autograd.
+
+The next C3 slice adds a two-stage float32 sum reduction with block partials and
+a final reduction kernel. `sum_f32` returns a one-element device buffer, uses
+float32 accumulation, handles empty input as zero, and documents that the
+parallel order is not bit-identical to sequential CPU summation. A GPU-gated
+differential test covers 513 values (multiple blocks), all six pointwise
+operators, and the reduction. NVRTC compilation and argument-validation tests
+run locally; the GPU-gated numerical test remains unrun here. Rank-2/batched
+GEMM and Tensor/autograd dispatch are still outstanding.
+
+Pointwise/reduction buffer APIs define float32 payload bytes as little-endian,
+matching CUDA device representation; host fixtures must encode/decode with
+little-endian byte conversion rather than relying on host-native endianness.

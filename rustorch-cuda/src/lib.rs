@@ -13,6 +13,22 @@ pub struct SoftwareCudaRuntime {
     device_index: usize,
 }
 
+#[cfg(feature = "cuda")]
+fn sum_f32_count(input_bytes: usize) -> Result<u32, rustorch_core::Error> {
+    if input_bytes % std::mem::size_of::<f32>() != 0 {
+        return Err(rustorch_core::Error::new(
+            rustorch_core::ErrorKind::InvalidShape,
+            "CUDA float32 reduction input byte length must be divisible by four",
+        ));
+    }
+    u32::try_from(input_bytes / std::mem::size_of::<f32>()).map_err(|_| {
+        rustorch_core::Error::new(
+            rustorch_core::ErrorKind::InvalidShape,
+            "CUDA reduction input exceeds the supported element count",
+        )
+    })
+}
+
 impl SoftwareCudaRuntime {
     /// Creates a bounded software CUDA runtime.
     #[must_use]
@@ -184,6 +200,8 @@ pub struct CudaRuntime {
     device: Device,
     stream: Arc<CudaStream>,
     pointwise_f32: CudaFunction,
+    reduce_sum_partials_f32: CudaFunction,
+    reduce_sum_final_f32: CudaFunction,
 }
 
 #[cfg(feature = "cuda")]
@@ -225,10 +243,30 @@ impl CudaRuntime {
                 format!("failed to load CUDA float32 pointwise kernel: {error}"),
             )
         })?;
+        let reduce_sum_partials_f32 =
+            module
+                .load_function("reduce_sum_partials_f32")
+                .map_err(|error| {
+                    rustorch_core::Error::new(
+                        rustorch_core::ErrorKind::UnsupportedOperator,
+                        format!("failed to load CUDA float32 reduction kernel: {error}"),
+                    )
+                })?;
+        let reduce_sum_final_f32 =
+            module
+                .load_function("reduce_sum_final_f32")
+                .map_err(|error| {
+                    rustorch_core::Error::new(
+                        rustorch_core::ErrorKind::UnsupportedOperator,
+                        format!("failed to load CUDA float32 final reduction kernel: {error}"),
+                    )
+                })?;
         Ok(Self {
             device,
             stream: context.default_stream(),
             pointwise_f32,
+            reduce_sum_partials_f32,
+            reduce_sum_final_f32,
         })
     }
 
@@ -296,8 +334,8 @@ impl CudaRuntime {
 
     /// Runs a contiguous float32 elementwise operation over byte buffers.
     ///
-    /// Inputs must contain IEEE-754 float32 byte representations, have equal
-    /// lengths for binary operations, and belong to this exact runtime.
+    /// Inputs must contain little-endian IEEE-754 float32 byte representations,
+    /// have equal lengths for binary operations, and belong to this exact runtime.
     /// Broadcasting and non-contiguous layouts are not supported. The result
     /// is a newly allocated device buffer.
     ///
@@ -369,6 +407,72 @@ impl CudaRuntime {
             rustorch_core::Error::new(
                 rustorch_core::ErrorKind::DeviceUnavailable,
                 format!("CUDA pointwise kernel launch failed: {error}"),
+            )
+        })?;
+        self.synchronize()?;
+        Ok(output)
+    }
+
+    /// Computes a float32 sum and returns the result as a one-element device
+    /// buffer.
+    ///
+    /// Empty input produces a zero-valued result. The reduction uses a
+    /// two-stage float32 accumulation; input order therefore differs from a
+    /// sequential CPU sum and results need not be bit-identical.
+    ///
+    /// # Errors
+    /// Returns typed errors for runtime ownership, invalid byte length,
+    /// unsupported element count, allocation, launch, or synchronization.
+    pub fn sum_f32(&self, input: &CudaBuffer) -> Result<CudaBuffer, rustorch_core::Error> {
+        self.validate_buffer(input)?;
+        let count = sum_f32_count(input.byte_len)?;
+        let mut output = self.allocate_bytes(std::mem::size_of::<f32>())?;
+        if count == 0 {
+            return Ok(output);
+        }
+        let partial_count = count.div_ceil(256);
+        let partial_bytes = usize::try_from(partial_count)
+            .ok()
+            .and_then(|partial_count| partial_count.checked_mul(std::mem::size_of::<f32>()))
+            .ok_or_else(|| {
+                rustorch_core::Error::new(
+                    rustorch_core::ErrorKind::Allocation,
+                    "CUDA reduction partial buffer size overflow",
+                )
+            })?;
+        let mut partials = self.allocate_bytes(partial_bytes)?;
+        let input_storage = input.storage.as_ref().ok_or_else(|| {
+            rustorch_core::Error::new(
+                rustorch_core::ErrorKind::InternalInvariant,
+                "non-empty CUDA input has no device allocation",
+            )
+        })?;
+        let partial_storage = partials.storage.as_mut().ok_or_else(|| {
+            rustorch_core::Error::new(
+                rustorch_core::ErrorKind::InternalInvariant,
+                "CUDA reduction partial buffer has no device allocation",
+            )
+        })?;
+        let output_storage = output.storage.as_mut().ok_or_else(|| {
+            rustorch_core::Error::new(
+                rustorch_core::ErrorKind::InternalInvariant,
+                "CUDA reduction output has no device allocation",
+            )
+        })?;
+        native_kernels::launch_sum_f32(
+            &self.stream,
+            &self.reduce_sum_partials_f32,
+            &self.reduce_sum_final_f32,
+            input_storage,
+            partial_storage,
+            output_storage,
+            count,
+            partial_count,
+        )
+        .map_err(|error| {
+            rustorch_core::Error::new(
+                rustorch_core::ErrorKind::DeviceUnavailable,
+                format!("CUDA float32 reduction failed: {error}"),
             )
         })?;
         self.synchronize()?;
@@ -476,6 +580,53 @@ extern "C" __global__ void pointwise_f32(
         case 4: output[index] = -a; break;
         case 5: output[index] = a < 0.0f ? 0.0f : a; break;
         default: output[index] = 0.0f; break;
+    }
+}
+
+extern "C" __global__ void reduce_sum_partials_f32(
+    const float* input,
+    float* partials,
+    unsigned int count
+) {
+    __shared__ float values[256];
+    unsigned int index = blockIdx.x * blockDim.x + threadIdx.x;
+    float sum = 0.0f;
+    for (unsigned int i = index; i < count; i += gridDim.x * blockDim.x) {
+        sum += input[i];
+    }
+    values[threadIdx.x] = sum;
+    __syncthreads();
+    for (unsigned int offset = blockDim.x / 2; offset > 0; offset >>= 1) {
+        if (threadIdx.x < offset) {
+            values[threadIdx.x] += values[threadIdx.x + offset];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        partials[blockIdx.x] = values[0];
+    }
+}
+
+extern "C" __global__ void reduce_sum_final_f32(
+    const float* partials,
+    float* output,
+    unsigned int partial_count
+) {
+    __shared__ float values[256];
+    float sum = 0.0f;
+    for (unsigned int i = threadIdx.x; i < partial_count; i += blockDim.x) {
+        sum += partials[i];
+    }
+    values[threadIdx.x] = sum;
+    __syncthreads();
+    for (unsigned int offset = blockDim.x / 2; offset > 0; offset >>= 1) {
+        if (threadIdx.x < offset) {
+            values[threadIdx.x] += values[threadIdx.x + offset];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        output[0] = values[0];
     }
 }
 "#;
@@ -666,6 +817,45 @@ mod native_kernels {
         unsafe { launch.launch(config) }?;
         Ok(())
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn launch_sum_f32(
+        stream: &Arc<CudaStream>,
+        partial_function: &CudaFunction,
+        final_function: &CudaFunction,
+        input: &CudaSlice<u8>,
+        partials: &mut CudaSlice<u8>,
+        output: &mut CudaSlice<u8>,
+        count: u32,
+        partial_count: u32,
+    ) -> Result<(), cudarc::driver::DriverError> {
+        let partial_config = LaunchConfig {
+            grid_dim: (partial_count, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut partial_launch = stream.launch_builder(partial_function);
+        partial_launch.arg(input).arg(&mut *partials).arg(&count);
+        // SAFETY: input, partial, and output byte lengths are validated by
+        // `CudaRuntime::sum_f32`; the kernels use float32 pointers and process
+        // exactly `count` values into `partial_count` values.
+        unsafe { partial_launch.launch(partial_config) }?;
+
+        let final_config = LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut final_launch = stream.launch_builder(final_function);
+        final_launch
+            .arg(&*partials)
+            .arg(&mut *output)
+            .arg(&partial_count);
+        // SAFETY: both buffers are sized as float32 arrays and the final
+        // kernel writes exactly one float32 output.
+        unsafe { final_launch.launch(final_config) }?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -694,6 +884,99 @@ mod tests {
             device(0).unwrap_err().kind(),
             rustorch_core::ErrorKind::UnsupportedBackend
         );
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_sum_validates_float32_lengths_and_bounds() {
+        assert_eq!(sum_f32_count(0).unwrap(), 0);
+        assert_eq!(sum_f32_count(4).unwrap(), 1);
+        assert_eq!(
+            sum_f32_count(3).unwrap_err().kind(),
+            rustorch_core::ErrorKind::InvalidShape
+        );
+        assert_eq!(
+            sum_f32_count(usize::MAX).unwrap_err().kind(),
+            rustorch_core::ErrorKind::InvalidShape
+        );
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires an NVIDIA driver and CUDA GPU"]
+    fn cuda_float32_kernels_match_host_references() {
+        let runtime = CudaRuntime::new(0).unwrap();
+        let left_values: Vec<f32> = (0..513).map(|index| index as f32 * 0.25 - 32.0).collect();
+        let right_values: Vec<f32> = (0..513).map(|index| index as f32 * 0.125 + 1.0).collect();
+        let left_bytes: Vec<u8> = left_values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let right_bytes: Vec<u8> = right_values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let left = runtime.copy_from_host(&left_bytes).unwrap();
+        let right = runtime.copy_from_host(&right_bytes).unwrap();
+
+        for (op, expected) in [
+            (
+                CudaPointwiseOp::Add,
+                left_values
+                    .iter()
+                    .zip(&right_values)
+                    .map(|(left, right)| left + right)
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                CudaPointwiseOp::Sub,
+                left_values
+                    .iter()
+                    .zip(&right_values)
+                    .map(|(left, right)| left - right)
+                    .collect(),
+            ),
+            (
+                CudaPointwiseOp::Mul,
+                left_values
+                    .iter()
+                    .zip(&right_values)
+                    .map(|(left, right)| left * right)
+                    .collect(),
+            ),
+            (
+                CudaPointwiseOp::Div,
+                left_values
+                    .iter()
+                    .zip(&right_values)
+                    .map(|(left, right)| left / right)
+                    .collect(),
+            ),
+            (
+                CudaPointwiseOp::Neg,
+                left_values.iter().map(|value| -value).collect(),
+            ),
+            (
+                CudaPointwiseOp::Relu,
+                left_values.iter().map(|value| value.max(0.0)).collect(),
+            ),
+        ] {
+            let result = runtime
+                .pointwise_f32(op, &left, if op.is_binary() { Some(&right) } else { None })
+                .unwrap()
+                .copy_to_host()
+                .unwrap();
+            let actual: Vec<f32> = result
+                .chunks_exact(std::mem::size_of::<f32>())
+                .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+                .collect();
+            assert_eq!(actual, expected);
+        }
+
+        let sum = runtime.sum_f32(&left).unwrap().copy_to_host().unwrap();
+        let actual_sum = f32::from_le_bytes(sum.try_into().unwrap());
+        let expected_sum: f32 = left_values.iter().sum();
+        assert!((actual_sum - expected_sum).abs() <= 0.01);
     }
 
     #[cfg(feature = "cuda")]
